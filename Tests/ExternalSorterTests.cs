@@ -7,34 +7,34 @@ namespace Tests;
 public class ExternalSorterTests
 {
     [Fact]
-    public void OutputIsOrderedByTextThenNumber()
+    public async Task OutputIsOrderedByTextThenNumber()
     {
         using TempWorkspace workspace = new();
         Generate(workspace, sizeBytes: 200 * 1024, seed: 42);
 
-        Sort(workspace, chunkSizeBytes: 16 * 1024);
+        await Sort(workspace, chunkSizeBytes: 16 * 1024);
 
         AssertOrdered(workspace.Output);
     }
 
     [Fact]
-    public void OutputIsPermutationOfValidInput()
+    public async Task OutputIsPermutationOfValidInput()
     {
         using TempWorkspace workspace = new();
         Generate(workspace, sizeBytes: 200 * 1024, seed: 42);
 
-        Sort(workspace, chunkSizeBytes: 16 * 1024);
+        await Sort(workspace, chunkSizeBytes: 16 * 1024);
 
         AssertSameLines(workspace.Input, workspace.Output);
     }
 
     [Fact]
-    public void EmptyInputProducesEmptyOutput()
+    public async Task EmptyInputProducesEmptyOutput()
     {
         using TempWorkspace workspace = new();
         File.WriteAllText(workspace.Input, string.Empty);
 
-        var result = Sort(workspace);
+        var result = await Sort(workspace);
 
         Assert.Equal(0L, result.LinesWritten);
         Assert.Equal(0L, result.LinesSkipped);
@@ -43,24 +43,24 @@ public class ExternalSorterTests
     }
 
     [Fact]
-    public void SingleLinePassesThroughUnchanged()
+    public async Task SingleLinePassesThroughUnchanged()
     {
         using TempWorkspace workspace = new();
         File.WriteAllLines(workspace.Input, ["415. Apple"]);
 
-        var result = Sort(workspace);
+        var result = await Sort(workspace);
 
         Assert.Equal(1L, result.LinesWritten);
         Assert.Equal(["415. Apple"], File.ReadAllLines(workspace.Output));
     }
 
     [Fact]
-    public void LinesSharingOneTextAreOrderedByNumber()
+    public async Task LinesSharingOneTextAreOrderedByNumber()
     {
         using TempWorkspace workspace = new();
         File.WriteAllLines(workspace.Input, ["100. Apple", "3. Apple", "20. Apple", "9. Apple", "1. Apple"]);
 
-        Sort(workspace);
+        await Sort(workspace);
 
         Assert.Equal(
             ["1. Apple", "3. Apple", "9. Apple", "20. Apple", "100. Apple"],
@@ -68,12 +68,12 @@ public class ExternalSorterTests
     }
 
     [Fact]
-    public void ChunkSmallerThanInputProducesSeveralRunsAndStillSorts()
+    public async Task ChunkSmallerThanInputProducesSeveralRunsAndStillSorts()
     {
         using TempWorkspace workspace = new();
         Generate(workspace, sizeBytes: 200 * 1024, seed: 7);
 
-        var result = Sort(workspace, chunkSizeBytes: 8 * 1024);
+        var result = await Sort(workspace, chunkSizeBytes: 8 * 1024);
 
         Assert.True(result.RunCount > 1, $"Expected the input to be split into several runs, got {result.RunCount}.");
         AssertOrdered(workspace.Output);
@@ -82,7 +82,7 @@ public class ExternalSorterTests
     }
 
     [Fact]
-    public void MalformedLinesAreSkippedCountedAndLeftOutOfOutput()
+    public async Task MalformedLinesAreSkippedCountedAndLeftOutOfOutput()
     {
         using TempWorkspace workspace = new();
         File.WriteAllLines(workspace.Input,
@@ -95,7 +95,7 @@ public class ExternalSorterTests
             "7. Cherry"
         ]);
 
-        var result = Sort(workspace);
+        var result = await Sort(workspace);
 
         Assert.Equal(3L, result.LinesWritten);
         Assert.Equal(3L, result.LinesSkipped);
@@ -104,7 +104,7 @@ public class ExternalSorterTests
 
     // Before Number was a long, every line here above int.MaxValue was silently dropped as malformed.
     [Fact]
-    public void NumbersBeyondIntRangeAreSortedAndKept()
+    public async Task NumbersBeyondIntRangeAreSortedAndKept()
     {
         using TempWorkspace workspace = new();
         File.WriteAllLines(workspace.Input,
@@ -118,7 +118,7 @@ public class ExternalSorterTests
         ]);
 
         // A 1-byte chunk puts every line in its own run, so large numbers go through run files and the merge.
-        var result = Sort(workspace, chunkSizeBytes: 1);
+        var result = await Sort(workspace, chunkSizeBytes: 1);
 
         Assert.Equal(0L, result.LinesSkipped);
         Assert.Equal(
@@ -126,14 +126,13 @@ public class ExternalSorterTests
             File.ReadAllLines(workspace.Output));
     }
 
-    // Sort runs on a separate task with a time limit, so a hang fails the test with a TimeoutException
-    // instead of blocking the whole test run.
+    // The timeout makes a stuck asynchronous open fail instead of blocking the whole test run.
     [Fact]
     public async Task MissingInputFileFailsInsteadOfHanging()
     {
         using TempWorkspace workspace = new();
 
-        var sort = Task.Run(() => Sort(workspace));
+        var sort = Sort(workspace);
 
         await Assert.ThrowsAsync<FileNotFoundException>(() => sort.WaitAsync(TimeSpan.FromSeconds(10)));
     }
@@ -145,7 +144,7 @@ public class ExternalSorterTests
         File.WriteAllLines(workspace.Input, ["1. Apple"]);
         using FileStream exclusiveLock = new(workspace.Input, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
 
-        var sort = Task.Run(() => Sort(workspace));
+        var sort = Sort(workspace);
 
         await Assert.ThrowsAnyAsync<IOException>(() => sort.WaitAsync(TimeSpan.FromSeconds(10)));
     }
@@ -160,8 +159,8 @@ public class ExternalSorterTests
         var sharedTemp = first.Temp;
 
         await Task.WhenAll(
-            Task.Run(() => new ExternalSorter(new SorterOptions(first.Input, first.Output, sharedTemp, 4 * 1024)).Sort()),
-            Task.Run(() => new ExternalSorter(new SorterOptions(second.Input, second.Output, sharedTemp, 4 * 1024)).Sort()));
+            new ExternalSorter(new SorterOptions(first.Input, first.Output, sharedTemp, 4 * 1024)).SortAsync(),
+            new ExternalSorter(new SorterOptions(second.Input, second.Output, sharedTemp, 4 * 1024)).SortAsync());
 
         AssertOrdered(first.Output);
         AssertSameLines(first.Input, first.Output);
@@ -171,7 +170,7 @@ public class ExternalSorterTests
 
     // A directory at the output path makes the final move fail after the merge has written the whole staging file.
     [Fact]
-    public void FailedFinalMergeKeepsExistingOutputAndRemovesStagingFile()
+    public async Task FailedFinalMergeKeepsExistingOutputAndRemovesStagingFile()
     {
         using TempWorkspace workspace = new();
         File.WriteAllLines(workspace.Input, ["2. Banana", "1. Apple"]);
@@ -179,7 +178,7 @@ public class ExternalSorterTests
         var previousOutput = Path.Combine(workspace.Output, "previous.txt");
         File.WriteAllText(previousOutput, "previous output");
 
-        Assert.ThrowsAny<IOException>(() => Sort(workspace));
+        await Assert.ThrowsAnyAsync<IOException>(() => Sort(workspace));
 
         Assert.Equal("previous output", File.ReadAllText(previousOutput));
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(workspace.Output)!, "*.tmp"));
@@ -195,7 +194,7 @@ public class ExternalSorterTests
         Generate(workspace, sizeBytes: 64 * 1024, seed: 1);
         var sorter = new ExternalSorter(new SorterOptions(workspace.Input, workspace.Output, workspace.Temp, 1024, workers));
 
-        var sort = Task.Run(sorter.Sort);
+        var sort = sorter.SortAsync();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => sort.WaitAsync(TimeSpan.FromSeconds(10)));
     }
@@ -203,26 +202,26 @@ public class ExternalSorterTests
     [Theory]
     [InlineData(0L)]
     [InlineData(-1L)]
-    public void RejectsNonPositiveChunkSize(long chunkSizeBytes)
+    public async Task RejectsNonPositiveChunkSize(long chunkSizeBytes)
     {
         using TempWorkspace workspace = new();
         File.WriteAllLines(workspace.Input, ["2. Banana", "1. Apple"]);
 
-        Assert.Throws<ArgumentOutOfRangeException>(() => Sort(workspace, chunkSizeBytes));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Sort(workspace, chunkSizeBytes));
     }
 
     [Fact]
-    public void SecondSortOnTheSameInstanceReportsOnlyItsOwnRun()
+    public async Task SecondSortOnTheSameInstanceReportsOnlyItsOwnRun()
     {
         using TempWorkspace workspace = new();
         // A 1-byte chunk makes one run per line, and a merge factor of 2 forces intermediate passes on the first sort.
         var sorter = new ExternalSorter(new SorterOptions(workspace.Input, workspace.Output, workspace.Temp, 1, MergeFactor: 2));
 
         File.WriteAllLines(workspace.Input, ["5. E", "bad", "4. D", "3. C", "also bad", "2. B", "1. A"]);
-        sorter.Sort();
+        await sorter.SortAsync();
 
         File.WriteAllLines(workspace.Input, ["9. Z", "still bad"]);
-        var second = sorter.Sort();
+        var second = await sorter.SortAsync();
 
         Assert.Equal(1L, second.LinesWritten);
         Assert.Equal(1L, second.LinesSkipped);
@@ -232,24 +231,24 @@ public class ExternalSorterTests
     }
 
     [Fact]
-    public void RunFilesAreDeletedAfterSorting()
+    public async Task RunFilesAreDeletedAfterSorting()
     {
         using TempWorkspace workspace = new();
         Generate(workspace, sizeBytes: 64 * 1024, seed: 1);
 
-        Sort(workspace, chunkSizeBytes: 8 * 1024);
+        await Sort(workspace, chunkSizeBytes: 8 * 1024);
 
         Assert.Empty(Directory.GetFiles(workspace.Temp));
     }
 
     [Fact]
-    public void RunsFarAboveMergeFactorAreMergedInSeveralPasses()
+    public async Task RunsFarAboveMergeFactorAreMergedInSeveralPasses()
     {
         using TempWorkspace workspace = new();
         Generate(workspace, sizeBytes: 64 * 1024, seed: 3);
         const int mergeFactor = 3;
 
-        var result = Sort(workspace, chunkSizeBytes: 1024, mergeFactor);
+        var result = await Sort(workspace, chunkSizeBytes: 1024, mergeFactor);
 
         // More than factor² runs guarantees one pass cannot bring them down to the factor.
         Assert.True(result.RunCount > mergeFactor * mergeFactor, $"Precondition: expected more than {mergeFactor * mergeFactor} runs, got {result.RunCount}.");
@@ -264,8 +263,8 @@ public class ExternalSorterTests
     private static void Generate(TempWorkspace workspace, long sizeBytes, int seed) =>
         new FileGenerator(new GeneratorOptions(workspace.Input, sizeBytes, seed)).Generate();
 
-    private static SortResult Sort(TempWorkspace workspace, long chunkSizeBytes = 1024 * 1024, int mergeFactor = SorterOptions.DefaultMergeFactor) =>
-        new ExternalSorter(new SorterOptions(workspace.Input, workspace.Output, workspace.Temp, chunkSizeBytes, MergeFactor: mergeFactor)).Sort();
+    private static Task<SortResult> Sort(TempWorkspace workspace, long chunkSizeBytes = 1024 * 1024, int mergeFactor = SorterOptions.DefaultMergeFactor) =>
+        new ExternalSorter(new SorterOptions(workspace.Input, workspace.Output, workspace.Temp, chunkSizeBytes, MergeFactor: mergeFactor)).SortAsync();
 
     private static void AssertOrdered(string path)
     {

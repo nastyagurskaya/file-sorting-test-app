@@ -47,18 +47,35 @@ if (!valid || input is null || output is null)
 }
 
 SortResult result;
+using CancellationTokenSource cancellationTokenSource = new();
+ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
+{
+    eventArgs.Cancel = true;
+    cancellationTokenSource.Cancel();
+};
+Console.CancelKeyPress += cancelHandler;
 
 // File-system problems (missing, locked or unwritable files) get a short message; anything else is a bug
 // and keeps its stack trace.
 try
 {
-    result = new ExternalSorter(new SorterOptions(input, output, temp, chunkSize, workers, mergeFactor)).Sort();
+    result = await new ExternalSorter(new SorterOptions(input, output, temp, chunkSize, workers, mergeFactor))
+        .SortAsync(cancellationTokenSource.Token);
+}
+catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested)
+{
+    return 130;
 }
 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
 {
     Console.Error.WriteLine($"Sort failed: {exception.Message}");
     return 1;
 }
+finally
+{
+    Console.CancelKeyPress -= cancelHandler;
+}
+
 Console.WriteLine($"Sorted {result.LinesWritten:N0} lines from {result.RunCount:N0} runs ({result.MergePasses} intermediate merge passes) to {output} on {workers} workers.");
 
 if (result.LinesSkipped > 0)

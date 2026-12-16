@@ -4,14 +4,17 @@ namespace Sorter.Merge;
 
 internal sealed class KWayMerger
 {
-    public long Merge(IReadOnlyList<TextReader> readers, TextWriter writer)
+    public async Task<long> MergeAsync(
+        IReadOnlyList<TextReader> readers,
+        TextWriter writer,
+        CancellationToken cancellationToken)
     {
         PriorityQueue<(LineRecord Record, int Run), LineRecord> queue = new(readers.Count, LineComparer.Instance);
         RecordWriter recordWriter = new(writer);
 
         for (var i = 0; i < readers.Count; i++)
         {
-            if (TryReadRecord(readers[i], out var record))
+            if (await ReadRecordAsync(readers[i], cancellationToken) is LineRecord record)
             {
                 queue.Enqueue((record, i), record);
             }
@@ -21,10 +24,10 @@ internal sealed class KWayMerger
 
         while (queue.TryPeek(out var item, out _))
         {
-            recordWriter.Write(item.Record);
+            await recordWriter.WriteAsync(item.Record, cancellationToken);
             lines++;
 
-            if (TryReadRecord(readers[item.Run], out var next))
+            if (await ReadRecordAsync(readers[item.Run], cancellationToken) is LineRecord next)
             {
                 queue.DequeueEnqueue((next, item.Run), next);
             }
@@ -34,24 +37,24 @@ internal sealed class KWayMerger
             }
         }
 
+        await recordWriter.FlushAsync(cancellationToken);
         return lines;
     }
 
-    private static bool TryReadRecord(TextReader reader, out LineRecord record)
+    private static async ValueTask<LineRecord?> ReadRecordAsync(TextReader reader, CancellationToken cancellationToken)
     {
-        var line = reader.ReadLine();
+        var line = await reader.ReadLineAsync(cancellationToken);
 
         if (line is null)
         {
-            record = default;
-            return false;
+            return null;
         }
 
-        if (!LineRecord.TryParse(line, out record))
+        if (!LineRecord.TryParse(line, out var record))
         {
             throw new InvalidDataException($"Corrupt run file, cannot parse line: {line}");
         }
 
-        return true;
+        return record;
     }
 }

@@ -7,11 +7,11 @@ namespace Sorter.Split;
 
 internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
 {
-    private const int BufferSize = 64 * 1024;
+    // Two pending chunks smooth brief worker imbalance without buffering one chunk per worker.
     private const int ChannelCapacity = 2;
     private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
-    public async Task<long> RunAsync()
+    public async Task<long> RunAsync(CancellationToken cancellationToken)
     {
         var workerCount = options.Workers ?? Environment.ProcessorCount;
         var channel = Channel.CreateBounded<RunChunk>(
@@ -30,9 +30,9 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
             {
                 try
                 {
-                    await foreach (var chunk in channel.Reader.ReadAllAsync())
+                    await foreach (var chunk in channel.Reader.ReadAllAsync(cancellationToken))
                     {
-                        WriteChunk(chunk.Records, chunk.Path);
+                        await WriteChunkAsync(chunk.Records, chunk.Path, cancellationToken);
                         chunk.Records.Clear();
                         freeBuffers.Writer.TryWrite(chunk.Records);
                     }
@@ -42,12 +42,12 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
                     channel.Writer.TryComplete(exception);
                     throw;
                 }
-            });
+            }, cancellationToken);
         }
 
         try
         {
-            return await ReadChunksAsync(channel.Writer, freeBuffers.Reader);
+            return await ReadChunksAsync(channel.Writer, freeBuffers.Reader, cancellationToken);
         }
         finally
         {
@@ -57,7 +57,8 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
 
     private async Task<long> ReadChunksAsync(
         ChannelWriter<RunChunk> writer,
-        ChannelReader<List<LineRecord>> freeBuffers)
+        ChannelReader<List<LineRecord>> freeBuffers,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -65,9 +66,9 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
             ChunkReader chunkReader = new(reader, options.ChunkSizeBytes);
             List<LineRecord> chunk = [];
 
-            while (chunkReader.ReadChunk(chunk))
+            while (await chunkReader.ReadChunkAsync(chunk, cancellationToken))
             {
-                await HandOverAsync(writer, chunk);
+                await HandOverAsync(writer, chunk, cancellationToken);
                 chunk = freeBuffers.TryRead(out var recycled) ? recycled : [];
             }
 
@@ -79,25 +80,49 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
         }
     }
 
-    private async Task HandOverAsync(ChannelWriter<RunChunk> writer, List<LineRecord> chunk)
+    private async Task HandOverAsync(
+        ChannelWriter<RunChunk> writer,
+        List<LineRecord> chunk,
+        CancellationToken cancellationToken)
     {
         var path = runFiles.CreateRunPath();
-        await writer.WriteAsync(new RunChunk(path, chunk));
+        await writer.WriteAsync(new RunChunk(path, chunk), cancellationToken);
     }
 
-    private static void WriteChunk(List<LineRecord> chunk, string path)
+    private static async Task WriteChunkAsync(List<LineRecord> chunk, string path, CancellationToken cancellationToken)
     {
         CollectionsMarshal.AsSpan(chunk).Sort(LineComparer.Instance);
-        using StreamWriter textWriter = new(path, append: false, _utf8NoBom, BufferSize);
+        await using StreamWriter textWriter = OpenSequentialWriter(path);
         RecordWriter writer = new(textWriter);
 
         foreach (var record in chunk)
         {
-            writer.Write(record);
+            await writer.WriteAsync(record, cancellationToken);
         }
+
+        await writer.FlushAsync(cancellationToken);
     }
 
     private static StreamReader OpenSequentialReader(string path) =>
-        new(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1, FileOptions.SequentialScan),
-            _utf8NoBom, detectEncodingFromByteOrderMarks: true, BufferSize);
+        new(new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                SorterBufferSizes.FileStreamBytes,
+                FileOptions.Asynchronous | FileOptions.SequentialScan),
+            _utf8NoBom,
+            detectEncodingFromByteOrderMarks: true,
+            bufferSize: SorterBufferSizes.ReaderChars);
+
+    private static StreamWriter OpenSequentialWriter(string path) =>
+        new(new FileStream(
+                path,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                SorterBufferSizes.FileStreamBytes,
+                FileOptions.Asynchronous | FileOptions.SequentialScan),
+            _utf8NoBom,
+            SorterBufferSizes.WriterChars);
 }

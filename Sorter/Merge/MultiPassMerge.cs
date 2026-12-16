@@ -5,12 +5,11 @@ namespace Sorter.Merge;
 
 internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
 {
-    private const int BufferSize = 64 * 1024;
     private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public int MergePasses { get; private set; }
 
-    public long Run()
+    public async Task<long> RunAsync(CancellationToken cancellationToken)
     {
         while (runFiles.Count > options.MergeFactor)
         {
@@ -19,9 +18,10 @@ internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
 
             for (var start = 0; start < passInputs.Length; start += options.MergeFactor)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var group = passInputs[start..Math.Min(start + options.MergeFactor, passInputs.Length)];
                 var merged = runFiles.CreateRunPath();
-                MergeFiles(group, merged);
+                await MergeFilesAsync(group, merged, cancellationToken);
 
                 foreach (var input in group)
                 {
@@ -34,7 +34,8 @@ internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
 
         try
         {
-            var lines = MergeFiles(runFiles.Paths, staging);
+            var lines = await MergeFilesAsync(runFiles.Paths, staging, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(staging, options.Output, overwrite: true);
             return lines;
         }
@@ -51,7 +52,10 @@ internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
         }
     }
 
-    private static long MergeFiles(IReadOnlyList<string> inputs, string outputPath)
+    private static async Task<long> MergeFilesAsync(
+        IReadOnlyList<string> inputs,
+        string outputPath,
+        CancellationToken cancellationToken)
     {
         List<StreamReader> readers = new(inputs.Count);
 
@@ -59,11 +63,12 @@ internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
         {
             for (var i = 0; i < inputs.Count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 readers.Add(OpenSequentialReader(inputs[i]));
             }
 
-            using StreamWriter writer = new(outputPath, append: false, _utf8NoBom, BufferSize);
-            return new KWayMerger().Merge(readers, writer);
+            await using StreamWriter writer = OpenSequentialWriter(outputPath);
+            return await new KWayMerger().MergeAsync(readers, writer, cancellationToken);
         }
         finally
         {
@@ -75,6 +80,25 @@ internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
     }
 
     private static StreamReader OpenSequentialReader(string path) =>
-        new(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1, FileOptions.SequentialScan),
-            _utf8NoBom, detectEncodingFromByteOrderMarks: false, BufferSize);
+        new(new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                SorterBufferSizes.FileStreamBytes,
+                FileOptions.Asynchronous | FileOptions.SequentialScan),
+            _utf8NoBom,
+            detectEncodingFromByteOrderMarks: false,
+            bufferSize: SorterBufferSizes.ReaderChars);
+
+    private static StreamWriter OpenSequentialWriter(string path) =>
+        new(new FileStream(
+                path,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                SorterBufferSizes.FileStreamBytes,
+                FileOptions.Asynchronous | FileOptions.SequentialScan),
+            _utf8NoBom,
+            SorterBufferSizes.WriterChars);
 }

@@ -9,13 +9,13 @@ internal sealed class ChunkReader(TextReader reader, long chunkSizeBytes)
 
     public long LinesSkipped { get; private set; }
 
-    public bool ReadChunk(List<LineRecord> chunk)
+    public async Task<bool> ReadChunkAsync(List<LineRecord> chunk, CancellationToken cancellationToken)
     {
         long chunkBytes = 0;
 
         while (chunkBytes < chunkSizeBytes)
         {
-            var line = _reader.ReadLine();
+            var line = await _reader.ReadLineAsync(cancellationToken);
             if (line is null)
             {
                 return chunk.Count > 0;

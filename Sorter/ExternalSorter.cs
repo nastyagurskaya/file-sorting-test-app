@@ -5,7 +5,7 @@ namespace Sorter;
 
 internal sealed class ExternalSorter(SorterOptions options)
 {
-    public SortResult Sort()
+    public async Task<SortResult> SortAsync(CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MergeFactor, 2);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.ChunkSizeBytes);
@@ -15,15 +15,16 @@ internal sealed class ExternalSorter(SorterOptions options)
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workers, nameof(options.Workers));
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(options.TempFolder);
         RunFiles runFiles = new(options.TempFolder);
 
         try
         {
-            long skipped = new SplitPhase(options, runFiles).RunAsync().GetAwaiter().GetResult();
+            long skipped = await new SplitPhase(options, runFiles).RunAsync(cancellationToken);
             var runCount = runFiles.Count;
             MultiPassMerge merge = new(options, runFiles);
-            var linesWritten = merge.Run();
+            var linesWritten = await merge.RunAsync(cancellationToken);
 
             return new SortResult(linesWritten, skipped, runCount, merge.MergePasses);
         }
