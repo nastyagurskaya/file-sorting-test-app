@@ -7,10 +7,10 @@ namespace Tests;
 public class FileGeneratorTests
 {
     [Fact]
-    public void EveryGeneratedLineIsWellFormed()
+    public async Task EveryGeneratedLineIsWellFormed()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 64 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 64 * 1024, seed: 42);
 
         foreach (var line in File.ReadLines(workspace.Output))
         {
@@ -19,71 +19,97 @@ public class FileGeneratorTests
     }
 
     [Fact]
-    public void ReportedCountsMatchTheFileOnDisk()
+    public async Task ReportedCountsMatchTheFileOnDisk()
     {
         using TempWorkspace workspace = new();
-        var result = Generate(workspace, sizeBytes: 64 * 1024, seed: 42);
+        var result = await Generate(workspace, sizeBytes: 64 * 1024, seed: 42);
 
         Assert.Equal(File.ReadLines(workspace.Output).Count(), result.LinesWritten);
         Assert.Equal(new FileInfo(workspace.Output).Length, result.BytesWritten);
     }
 
     [Fact]
-    public void StopsAtTheFirstLineThatReachesTheTargetSize()
+    public async Task WritesAtLeastTheTargetWithAtMostOneLineOvershootPerBlock()
     {
         using TempWorkspace workspace = new();
         const long target = 64 * 1024;
 
-        var result = Generate(workspace, target, seed: 42);
+        var result = await Generate(workspace, target, seed: 42);
 
         var lines = File.ReadAllLines(workspace.Output);
-        var withoutLastLine = result.BytesWritten - Encoding.UTF8.GetByteCount(lines[^1]) - 1;
+        var blockCount = (target + FileGenerator.BlockSizeBytes - 1) / FileGenerator.BlockSizeBytes;
+        var maximumLineBytes = lines.Max(line => Encoding.UTF8.GetByteCount(line) + 1);
 
         Assert.True(result.BytesWritten >= target, $"Wrote {result.BytesWritten} bytes, short of the {target} target.");
-        Assert.True(withoutLastLine < target, $"Overshot by more than one line: {withoutLastLine} bytes already reach {target}.");
+        Assert.True(result.BytesWritten - target <= blockCount * maximumLineBytes,
+            $"Overshot by more than one line per block: wrote {result.BytesWritten} for target {target}.");
     }
 
     [Fact]
-    public void SameSeedProducesIdenticalOutput()
+    public async Task SameSeedProducesIdenticalOutput()
     {
         using TempWorkspace first = new();
         using TempWorkspace second = new();
 
-        Generate(first, sizeBytes: 32 * 1024, seed: 7);
-        Generate(second, sizeBytes: 32 * 1024, seed: 7);
+        await Generate(first, sizeBytes: 32 * 1024, seed: 7);
+        await Generate(second, sizeBytes: 32 * 1024, seed: 7);
 
         Assert.Equal(File.ReadAllBytes(first.Output), File.ReadAllBytes(second.Output));
     }
 
     [Fact]
-    public void DifferentSeedsProduceDifferentOutput()
+    public async Task SameSeedProducesIdenticalOutputAcrossWorkerCounts()
     {
-        using TempWorkspace first = new();
-        using TempWorkspace second = new();
+        using TempWorkspace singleWorker = new();
+        using TempWorkspace fourWorkers = new();
 
-        Generate(first, sizeBytes: 32 * 1024, seed: 7);
-        Generate(second, sizeBytes: 32 * 1024, seed: 8);
+        await Generate(singleWorker, sizeBytes: 128 * 1024, seed: 42, workers: 1);
+        await Generate(fourWorkers, sizeBytes: 128 * 1024, seed: 42, workers: 4);
 
-        Assert.NotEqual(File.ReadAllBytes(first.Output), File.ReadAllBytes(second.Output));
+        Assert.Equal(File.ReadAllBytes(singleWorker.Output), File.ReadAllBytes(fourWorkers.Output));
     }
 
     [Fact]
-    public void OmittedSeedProducesDifferentOutputOnEachRun()
-    {
-        using TempWorkspace first = new();
-        using TempWorkspace second = new();
-
-        Generate(first, sizeBytes: 32 * 1024, seed: null);
-        Generate(second, sizeBytes: 32 * 1024, seed: null);
-
-        Assert.NotEqual(File.ReadAllBytes(first.Output), File.ReadAllBytes(second.Output));
-    }
-
-    [Fact]
-    public void ManyLinesShareTheSameText()
+    public async Task CancelledGenerationThrowsOperationCanceledException()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
+        using CancellationTokenSource cancellation = new();
+        cancellation.Cancel();
+
+        var generator = new FileGenerator(new GeneratorOptions(workspace.Output, 64 * 1024, 42));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => generator.GenerateAsync(cancellation.Token));
+    }
+
+    [Fact]
+    public async Task DifferentSeedsProduceDifferentOutput()
+    {
+        using TempWorkspace first = new();
+        using TempWorkspace second = new();
+
+        await Generate(first, sizeBytes: 32 * 1024, seed: 7);
+        await Generate(second, sizeBytes: 32 * 1024, seed: 8);
+
+        Assert.NotEqual(File.ReadAllBytes(first.Output), File.ReadAllBytes(second.Output));
+    }
+
+    [Fact]
+    public async Task OmittedSeedProducesDifferentOutputOnEachRun()
+    {
+        using TempWorkspace first = new();
+        using TempWorkspace second = new();
+
+        await Generate(first, sizeBytes: 32 * 1024, seed: null);
+        await Generate(second, sizeBytes: 32 * 1024, seed: null);
+
+        Assert.NotEqual(File.ReadAllBytes(first.Output), File.ReadAllBytes(second.Output));
+    }
+
+    [Fact]
+    public async Task ManyLinesShareTheSameText()
+    {
+        using TempWorkspace workspace = new();
+        await Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
 
         var records = ReadRecords(workspace);
         var distinctTexts = records.Select(record => record.Text).Distinct(StringComparer.Ordinal).Count();
@@ -94,10 +120,10 @@ public class FileGeneratorTests
     }
 
     [Fact]
-    public void MostNumbersStayInTheSmallRealisticRange()
+    public async Task MostNumbersStayInTheSmallRealisticRange()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 64 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 64 * 1024, seed: 42);
 
         var records = ReadRecords(workspace);
         var small = records.Count(record => record.Number is >= 1 and <= 99_999);
@@ -109,10 +135,10 @@ public class FileGeneratorTests
     // Every length from 1 to 19 digits, so generated data covers the int boundary and the long range,
     // not just tiny numbers plus a cluster of 19-digit ones.
     [Fact]
-    public void ProducesNumbersOfEveryLengthUpToLong()
+    public async Task ProducesNumbersOfEveryLengthUpToLong()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
 
         var lengths = ReadRecords(workspace).Select(record => record.Number.ToString().Length).ToHashSet();
 
@@ -122,20 +148,20 @@ public class FileGeneratorTests
     // The pool deliberately holds values such as "32. Cherry is the best" so generated data
     // exercises the parser's first-separator-only rule.
     [Fact]
-    public void ProducesTextsThatThemselvesContainTheSeparator()
+    public async Task ProducesTextsThatThemselvesContainTheSeparator()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
 
         Assert.Contains(ReadRecords(workspace), record => record.Text.Contains(LineRecord.Separator, StringComparison.Ordinal));
     }
 
     // Case variants make the ordinal, case-sensitive comparison observable in generated data.
     [Fact]
-    public void ProducesTextsThatDifferOnlyByCase()
+    public async Task ProducesTextsThatDifferOnlyByCase()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 512 * 1024, seed: 42);
 
         HashSet<string> texts = [.. ReadRecords(workspace).Select(record => record.Text)];
 
@@ -143,10 +169,10 @@ public class FileGeneratorTests
     }
 
     [Fact]
-    public void WritesUnixLineEndingsWithoutBom()
+    public async Task WritesUnixLineEndingsWithoutBom()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 32 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 32 * 1024, seed: 42);
 
         var bytes = File.ReadAllBytes(workspace.Output);
 
@@ -154,8 +180,13 @@ public class FileGeneratorTests
         Assert.DoesNotContain((byte)'\r', bytes);
     }
 
-    private static GenerationResult Generate(TempWorkspace workspace, long sizeBytes, int? seed) =>
-        new FileGenerator(new GeneratorOptions(workspace.Output, sizeBytes, seed)).Generate();
+    private static Task<GenerationResult> Generate(
+        TempWorkspace workspace,
+        long sizeBytes,
+        int? seed,
+        int? workers = null) =>
+        new FileGenerator(new GeneratorOptions(workspace.Output, sizeBytes, seed, workers))
+            .GenerateAsync();
 
     private static List<LineRecord> ReadRecords(TempWorkspace workspace)
     {

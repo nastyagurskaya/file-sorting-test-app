@@ -10,7 +10,7 @@ public class ExternalSorterTests
     public async Task OutputIsOrderedByTextThenNumber()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 200 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 200 * 1024, seed: 42);
 
         await Sort(workspace, chunkSizeBytes: 16 * 1024);
 
@@ -21,7 +21,7 @@ public class ExternalSorterTests
     public async Task OutputIsPermutationOfValidInput()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 200 * 1024, seed: 42);
+        await Generate(workspace, sizeBytes: 200 * 1024, seed: 42);
 
         await Sort(workspace, chunkSizeBytes: 16 * 1024);
 
@@ -71,7 +71,7 @@ public class ExternalSorterTests
     public async Task ChunkSmallerThanInputProducesSeveralRunsAndStillSorts()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 200 * 1024, seed: 7);
+        await Generate(workspace, sizeBytes: 200 * 1024, seed: 7);
 
         var result = await Sort(workspace, chunkSizeBytes: 8 * 1024);
 
@@ -154,8 +154,8 @@ public class ExternalSorterTests
     {
         using TempWorkspace first = new();
         using TempWorkspace second = new();
-        Generate(first, sizeBytes: 1024 * 1024, seed: 11);
-        Generate(second, sizeBytes: 1024 * 1024, seed: 12);
+        await Generate(first, sizeBytes: 1024 * 1024, seed: 11);
+        await Generate(second, sizeBytes: 1024 * 1024, seed: 12);
         var sharedTemp = first.Temp;
 
         await Task.WhenAll(
@@ -191,7 +191,7 @@ public class ExternalSorterTests
     public async Task RejectsNonPositiveWorkerCount(int workers)
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 64 * 1024, seed: 1);
+        await Generate(workspace, sizeBytes: 64 * 1024, seed: 1);
         var sorter = new ExternalSorter(new SorterOptions(workspace.Input, workspace.Output, workspace.Temp, 1024, workers));
 
         var sort = sorter.SortAsync();
@@ -234,7 +234,7 @@ public class ExternalSorterTests
     public async Task RunFilesAreDeletedAfterSorting()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 64 * 1024, seed: 1);
+        await Generate(workspace, sizeBytes: 64 * 1024, seed: 1);
 
         await Sort(workspace, chunkSizeBytes: 8 * 1024);
 
@@ -245,7 +245,7 @@ public class ExternalSorterTests
     public async Task RunsFarAboveMergeFactorAreMergedInSeveralPasses()
     {
         using TempWorkspace workspace = new();
-        Generate(workspace, sizeBytes: 64 * 1024, seed: 3);
+        await Generate(workspace, sizeBytes: 64 * 1024, seed: 3);
         const int mergeFactor = 3;
 
         var result = await Sort(workspace, chunkSizeBytes: 1024, mergeFactor);
@@ -260,8 +260,8 @@ public class ExternalSorterTests
 
     // FileGenerator is only a source of realistic, varied input here — these tests assert on
     // ExternalSorter's behavior, not on what FileGenerator produces.
-    private static void Generate(TempWorkspace workspace, long sizeBytes, int seed) =>
-        new FileGenerator(new GeneratorOptions(workspace.Input, sizeBytes, seed)).Generate();
+    private static Task<GenerationResult> Generate(TempWorkspace workspace, long sizeBytes, int seed) =>
+        new FileGenerator(new GeneratorOptions(workspace.Input, sizeBytes, seed)).GenerateAsync();
 
     private static Task<SortResult> Sort(TempWorkspace workspace, long chunkSizeBytes = 1024 * 1024, int mergeFactor = SorterOptions.DefaultMergeFactor) =>
         new ExternalSorter(new SorterOptions(workspace.Input, workspace.Output, workspace.Temp, chunkSizeBytes, MergeFactor: mergeFactor)).SortAsync();

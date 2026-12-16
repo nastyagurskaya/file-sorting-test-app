@@ -1,60 +1,189 @@
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 using Shared;
 
 namespace Generator;
 
-internal record GeneratorOptions(string Output, long SizeBytes, int? Seed);
+internal record GeneratorOptions(
+    string Output,
+    long SizeBytes,
+    int? Seed,
+    int? Workers = null);
 
 internal record GenerationResult(long LinesWritten, long BytesWritten);
 
 internal sealed class FileGenerator(GeneratorOptions options)
 {
-    private const int BufferSize = 1024 * 1024;
+    // The 1 GB benchmarks favored 4 MB blocks; recycling bounds their memory cost.
+    internal const int BlockSizeBytes = 4 * 1024 * 1024;
+    // Recycling bounds retained block memory to BlockSize × (workers + 1).
+    private const int StreamWriterBufferChars = 1024;
+    private const int MaximumNumberChars = 20;
 
+    // Four workers beat ten in the three-run 1 GB medians for both measured block sizes.
+    private const int DefaultMaxWorkers = 4;
+
+    private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly string[] _textPool = BuildTextPool();
+    private static readonly int _maximumLineBytes = MaximumNumberChars + LineRecord.Separator.Length +
+        Encoding.UTF8.GetMaxByteCount(_textPool.Max(text => text.Length)) + 1;
 
-    // No seed means a different file on every run; a seed makes the output reproducible.
-    private readonly Random _random = options.Seed is int seed ? new Random(seed) : new Random();
-
-    public GenerationResult Generate()
+    public async Task<GenerationResult> GenerateAsync(CancellationToken cancellationToken = default)
     {
-        using StreamWriter writer = new(options.Output, append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), BufferSize);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.SizeBytes);
+        var workerCount = options.Workers ?? Math.Min(Environment.ProcessorCount, DefaultMaxWorkers);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount, nameof(options.Workers));
 
-        writer.NewLine = "\n";
+        using CancellationTokenSource linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var channel = Channel.CreateBounded<Task<ReadOnlyMemory<byte>>>(
+            new BoundedChannelOptions(workerCount)
+            {
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleWriter = true,
+                SingleReader = true
+            });
+        var freeBuffers = Channel.CreateUnbounded<byte[]>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
 
-        long lines = 0;
-        long bytes = 0;
-
-        // Stops at the first line that reaches the target, so the file may overshoot by one line.
-        while (bytes < options.SizeBytes)
+        var producer = ProduceBlocksAsync(channel.Writer, freeBuffers.Reader, linkedCancellation.Token);
+        try
         {
-            var line = new LineRecord(NextNumber(), _textPool[_random.Next(_textPool.Length)]).ToString();
-            var byteLength = Encoding.UTF8.GetByteCount(line);
-            writer.WriteLine(line);
-            bytes += byteLength + 1;
-            lines++;
+            await using FileStream output = new(
+                options.Output,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 0,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            long lines = 0;
+            long bytes = 0;
+
+            await foreach (var blockTask in channel.Reader.ReadAllAsync(linkedCancellation.Token))
+            {
+                var block = await blockTask;
+                await output.WriteAsync(block, linkedCancellation.Token);
+                bytes += block.Length;
+                lines += CountLines(block.Span);
+                MemoryMarshal.TryGetArray(block, out ArraySegment<byte> segment);
+                freeBuffers.Writer.TryWrite(segment.Array!);
+            }
+
+            await producer;
+            return new GenerationResult(lines, bytes);
+        }
+        catch
+        {
+            linkedCancellation.Cancel();
+            try
+            {
+                await producer;
+            }
+            catch (OperationCanceledException) when (linkedCancellation.IsCancellationRequested)
+            {
+            }
+
+            throw;
+        }
+    }
+
+    private async Task ProduceBlocksAsync(
+        ChannelWriter<Task<ReadOnlyMemory<byte>>> writer,
+        ChannelReader<byte[]> freeBuffers,
+        CancellationToken cancellationToken)
+    {
+        Random masterRandom = options.Seed is int seed ? new Random(seed) : new Random();
+        long remaining = options.SizeBytes;
+
+        try
+        {
+            while (remaining > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!await writer.WaitToWriteAsync(cancellationToken))
+                {
+                    break;
+                }
+
+                var budget = (int)Math.Min(BlockSizeBytes, remaining);
+                var blockSeed = masterRandom.Next();
+                var buffer = freeBuffers.TryRead(out var recycled)
+                    ? recycled
+                    : new byte[checked(BlockSizeBytes + _maximumLineBytes)];
+                var block = Task.Run(() => GenerateBlock(budget, blockSeed, buffer, cancellationToken), cancellationToken);
+                await writer.WriteAsync(block, cancellationToken);
+                remaining -= budget;
+            }
+
+            writer.TryComplete();
+        }
+        catch (Exception exception)
+        {
+            writer.TryComplete(exception);
+            throw;
+        }
+    }
+
+    internal static ReadOnlyMemory<byte> GenerateBlock(
+        int budget,
+        int seed,
+        byte[] buffer,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budget);
+        using MemoryStream stream = new(buffer, 0, buffer.Length, writable: true, publiclyVisible: true);
+        stream.SetLength(0);
+        stream.Position = 0;
+        using (StreamWriter writer = new(stream, _utf8NoBom, StreamWriterBufferChars, leaveOpen: true) { NewLine = "\n" })
+        {
+            Random random = new(seed);
+            long bytes = 0;
+
+            while (bytes < budget)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var line = new LineRecord(NextNumber(random), _textPool[random.Next(_textPool.Length)]).ToString();
+                var byteLength = Encoding.UTF8.GetByteCount(line) + 1;
+                writer.WriteLine(line);
+                bytes += byteLength;
+            }
         }
 
-        return new GenerationResult(lines, bytes);
+        return new ReadOnlyMemory<byte>(buffer, 0, checked((int)stream.Length));
+    }
+
+    private static long CountLines(ReadOnlySpan<byte> block)
+    {
+        long lines = 0;
+        foreach (var value in block)
+        {
+            if (value == (byte)'\n')
+            {
+                lines++;
+            }
+        }
+
+        return lines;
     }
 
     // Mostly small numbers like the brief's example. About 1 in 100 gets a random length of 1-19 digits:
     // a uniform draw over the whole long range would be almost always 19 digits and never hit the int boundary.
-    private long NextNumber()
+    private static long NextNumber(Random random)
     {
-        if (_random.Next(100) != 0)
+        if (random.Next(100) != 0)
         {
-            return _random.Next(1, 100_000);
+            return random.Next(1, 100_000);
         }
 
-        var digits = _random.Next(1, 20);
+        var digits = random.Next(1, 20);
         long low = 1;
         for (var i = 1; i < digits; i++)
         {
             low *= 10;
         }
 
-        return _random.NextInt64(low, digits == 19 ? long.MaxValue : low * 10);
+        return random.NextInt64(low, digits == 19 ? long.MaxValue : low * 10);
     }
 
     private static string[] BuildTextPool()
