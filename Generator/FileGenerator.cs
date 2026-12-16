@@ -17,7 +17,6 @@ internal sealed class FileGenerator(GeneratorOptions options)
 {
     // The 1 GB benchmarks favored 4 MB blocks; recycling bounds their memory cost.
     internal const int BlockSizeBytes = 4 * 1024 * 1024;
-    // Recycling bounds retained block memory to BlockSize × (workers + 1).
     private const int StreamWriterBufferChars = 1024;
     private const int MaximumNumberChars = 20;
 
@@ -36,6 +35,9 @@ internal sealed class FileGenerator(GeneratorOptions options)
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount, nameof(options.Workers));
 
         using CancellationTokenSource linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        // The semaphore caps blocks being generated at workers; the channel caps blocks held in memory at
+        // workers queued plus the one being written.
+        using SemaphoreSlim generationSlots = new(workerCount, workerCount);
         var channel = Channel.CreateBounded<Task<ReadOnlyMemory<byte>>>(
             new BoundedChannelOptions(workerCount)
             {
@@ -45,33 +47,16 @@ internal sealed class FileGenerator(GeneratorOptions options)
             });
         var freeBuffers = Channel.CreateUnbounded<byte[]>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var staging = $"{options.Output}.{Guid.NewGuid().ToString("N")[..8]}.tmp";
 
-        var producer = ProduceBlocksAsync(channel.Writer, freeBuffers.Reader, linkedCancellation.Token);
+        var producer = ProduceBlocksAsync(channel.Writer, freeBuffers.Reader, generationSlots, linkedCancellation.Token);
         try
         {
-            await using FileStream output = new(
-                options.Output,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 0,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-            long lines = 0;
-            long bytes = 0;
-
-            await foreach (var blockTask in channel.Reader.ReadAllAsync(linkedCancellation.Token))
-            {
-                var block = await blockTask;
-                await output.WriteAsync(block, linkedCancellation.Token);
-                bytes += block.Length;
-                lines += CountLines(block.Span);
-                MemoryMarshal.TryGetArray(block, out ArraySegment<byte> segment);
-                freeBuffers.Writer.TryWrite(segment.Array!);
-            }
-
+            var result = await WriteBlocksAsync(channel.Reader, freeBuffers.Writer, staging, linkedCancellation.Token);
             await producer;
-            return new GenerationResult(lines, bytes);
+            linkedCancellation.Token.ThrowIfCancellationRequested();
+            File.Move(staging, options.Output, overwrite: true);
+            return result;
         }
         catch
         {
@@ -84,13 +69,64 @@ internal sealed class FileGenerator(GeneratorOptions options)
             {
             }
 
+            // Queued blocks must finish before the semaphore they release is disposed.
+            while (channel.Reader.TryRead(out var pending))
+            {
+                await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+
             throw;
         }
+        finally
+        {
+            try
+            {
+                if (File.Exists(staging))
+                {
+                    File.Delete(staging);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Could not delete temp file '{staging}': {exception.Message}");
+            }
+        }
+    }
+
+    private static async Task<GenerationResult> WriteBlocksAsync(
+        ChannelReader<Task<ReadOnlyMemory<byte>>> blocks,
+        ChannelWriter<byte[]> freeBuffers,
+        string path,
+        CancellationToken cancellationToken)
+    {
+        await using FileStream output = new(
+            path,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 0,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        long lines = 0;
+        long bytes = 0;
+
+        await foreach (var blockTask in blocks.ReadAllAsync(cancellationToken))
+        {
+            var block = await blockTask;
+            await output.WriteAsync(block, cancellationToken);
+            bytes += block.Length;
+            lines += CountLines(block.Span);
+            MemoryMarshal.TryGetArray(block, out ArraySegment<byte> segment);
+            freeBuffers.TryWrite(segment.Array!);
+        }
+
+        return new GenerationResult(lines, bytes);
     }
 
     private async Task ProduceBlocksAsync(
         ChannelWriter<Task<ReadOnlyMemory<byte>>> writer,
         ChannelReader<byte[]> freeBuffers,
+        SemaphoreSlim generationSlots,
         CancellationToken cancellationToken)
     {
         Random masterRandom = options.Seed is int seed ? new Random(seed) : new Random();
@@ -106,13 +142,26 @@ internal sealed class FileGenerator(GeneratorOptions options)
                     break;
                 }
 
+                await generationSlots.WaitAsync(cancellationToken);
                 var budget = (int)Math.Min(BlockSizeBytes, remaining);
                 var blockSeed = masterRandom.Next();
                 var buffer = freeBuffers.TryRead(out var recycled)
                     ? recycled
                     : new byte[checked(BlockSizeBytes + _maximumLineBytes)];
-                var block = Task.Run(() => GenerateBlock(budget, blockSeed, buffer, cancellationToken), cancellationToken);
-                await writer.WriteAsync(block, cancellationToken);
+                var block = Task.Run(() =>
+                {
+                    try
+                    {
+                        return GenerateBlock(budget, blockSeed, buffer, cancellationToken);
+                    }
+                    finally
+                    {
+                        generationSlots.Release();
+                    }
+                }, cancellationToken);
+                // Cannot fail: this is the only writer and WaitToWriteAsync saw room, so every started block is
+                // either written or drained.
+                writer.TryWrite(block);
                 remaining -= budget;
             }
 

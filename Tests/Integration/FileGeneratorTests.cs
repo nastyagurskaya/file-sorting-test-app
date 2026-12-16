@@ -30,6 +30,18 @@ public class FileGeneratorTests
     }
 
     [Fact]
+    public async Task ReplacesExistingOutputAndRemovesStagingFile()
+    {
+        using TempWorkspace workspace = new();
+        File.WriteAllText(workspace.Output, "existing output");
+
+        var result = await Generate(workspace, sizeBytes: 32 * 1024, seed: 42);
+
+        Assert.Equal(result.BytesWritten, new FileInfo(workspace.Output).Length);
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(workspace.Output)!, "output.txt.*.tmp"));
+    }
+
+    [Fact]
     public async Task WritesAtLeastTheTargetWithAtMostOneLineOvershootPerBlock()
     {
         using TempWorkspace workspace = new();
@@ -170,15 +182,30 @@ public class FileGeneratorTests
     }
 
     [Fact]
-    public async Task CancelledGenerationThrowsOperationCanceledException()
+    public async Task CancellationAfterTheFirstBlockKeepsExistingOutputAndRemovesStagingFile()
     {
         using TempWorkspace workspace = new();
+        File.WriteAllText(workspace.Output, "existing output");
+        var outputFolder = Path.GetDirectoryName(workspace.Output)!;
         using CancellationTokenSource cancellation = new();
-        cancellation.Cancel();
-
-        var generator = new FileGenerator(new GeneratorOptions(workspace.Output, 64 * 1024, 42));
+        using FileSystemWatcher watcher = new(outputFolder, "output.txt.*.tmp")
+        {
+            NotifyFilter = NotifyFilters.Size,
+            EnableRaisingEvents = true
+        };
+        TaskCompletionSource blockWritten = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Changed += (_, _) =>
+        {
+            cancellation.Cancel();
+            blockWritten.TrySetResult();
+        };
+        FileGenerator generator = new(new GeneratorOptions(workspace.Output, 1L << 30, 42, Workers: 1));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => generator.GenerateAsync(cancellation.Token));
+        await blockWritten.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("existing output", File.ReadAllText(workspace.Output));
+        Assert.Empty(Directory.GetFiles(outputFolder, "output.txt.*.tmp"));
     }
 
     private static Task<GenerationResult> Generate(

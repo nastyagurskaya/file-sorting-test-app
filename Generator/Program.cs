@@ -61,6 +61,11 @@ catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationR
 {
     return 130;
 }
+catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine($"Generation failed: {exception.Message}");
+    return 1;
+}
 finally
 {
     Console.CancelKeyPress -= cancelHandler;
