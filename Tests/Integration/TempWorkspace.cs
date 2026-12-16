@@ -1,4 +1,4 @@
-namespace Tests;
+namespace Tests.Integration;
 
 internal sealed class TempWorkspace : IDisposable
 {

@@ -1,7 +1,8 @@
 using Shared;
 
-namespace Tests;
+namespace Tests.Unit;
 
+[Trait("Category", "Unit")]
 public class LineRecordTests
 {
     [Fact]

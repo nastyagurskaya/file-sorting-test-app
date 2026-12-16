@@ -2,8 +2,9 @@ using System.Text;
 using Generator;
 using Shared;
 
-namespace Tests;
+namespace Tests.Integration;
 
+[Trait("Category", "Integration")]
 public class FileGeneratorTests
 {
     [Fact]
@@ -67,18 +68,6 @@ public class FileGeneratorTests
         await Generate(fourWorkers, sizeBytes: 128 * 1024, seed: 42, workers: 4);
 
         Assert.Equal(File.ReadAllBytes(singleWorker.Output), File.ReadAllBytes(fourWorkers.Output));
-    }
-
-    [Fact]
-    public async Task CancelledGenerationThrowsOperationCanceledException()
-    {
-        using TempWorkspace workspace = new();
-        using CancellationTokenSource cancellation = new();
-        cancellation.Cancel();
-
-        var generator = new FileGenerator(new GeneratorOptions(workspace.Output, 64 * 1024, 42));
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => generator.GenerateAsync(cancellation.Token));
     }
 
     [Fact]
@@ -178,6 +167,18 @@ public class FileGeneratorTests
 
         Assert.False(bytes.Take(3).SequenceEqual<byte>([0xEF, 0xBB, 0xBF]), "Output starts with a UTF-8 BOM.");
         Assert.DoesNotContain((byte)'\r', bytes);
+    }
+
+    [Fact]
+    public async Task CancelledGenerationThrowsOperationCanceledException()
+    {
+        using TempWorkspace workspace = new();
+        using CancellationTokenSource cancellation = new();
+        cancellation.Cancel();
+
+        var generator = new FileGenerator(new GeneratorOptions(workspace.Output, 64 * 1024, 42));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => generator.GenerateAsync(cancellation.Token));
     }
 
     private static Task<GenerationResult> Generate(

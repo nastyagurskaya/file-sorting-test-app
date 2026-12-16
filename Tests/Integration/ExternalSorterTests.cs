@@ -2,8 +2,9 @@ using Generator;
 using Shared;
 using Sorter;
 
-namespace Tests;
+namespace Tests.Integration;
 
+[Trait("Category", "Integration")]
 public class ExternalSorterTests
 {
     [Fact]
