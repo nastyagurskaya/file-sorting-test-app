@@ -6,7 +6,7 @@ using Shared;
 
 namespace Sorter;
 
-record SorterOptions(
+internal record SorterOptions(
     string Input,
     string Output,
     string TempFolder,
@@ -18,23 +18,23 @@ record SorterOptions(
 }
 
 // RunCount is what phase 1 produced; MergePasses counts the intermediate passes before the final merge.
-record SortResult(long LinesWritten, long LinesSkipped, int RunCount, int MergePasses);
+internal record SortResult(long LinesWritten, long LinesSkipped, int RunCount, int MergePasses);
 
-sealed class ExternalSorter(SorterOptions options)
+internal sealed class ExternalSorter(SorterOptions options)
 {
     // Readers allocate a byte buffer plus a char buffer (~3x this), writers a char plus byte buffer (~5x), so large
     // buffers multiply by every run open during a merge.
-    const int BufferSize = 64 * 1024;
-    const int ChannelCapacity = 2;
+    private const int BufferSize = 64 * 1024;
+    private const int ChannelCapacity = 2;
 
-    static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     // Unique per instance so concurrent sorts sharing --temp don't write to each other's run files.
-    readonly string runTag = Guid.NewGuid().ToString("N")[..8];
+    private readonly string _runTag = Guid.NewGuid().ToString("N")[..8];
 
-    long skipped;
-    int mergePasses;
-    int nextRunIndex;
+    private long _skipped;
+    private int _mergePasses;
+    private int _nextRunIndex;
 
     public SortResult Sort()
     {
@@ -47,8 +47,8 @@ sealed class ExternalSorter(SorterOptions options)
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workers, nameof(options.Workers));
         }
 
-        skipped = 0;
-        mergePasses = 0;
+        _skipped = 0;
+        _mergePasses = 0;
 
         Directory.CreateDirectory(options.TempFolder);
         List<string> runFiles = [];
@@ -59,7 +59,7 @@ sealed class ExternalSorter(SorterOptions options)
             var runCount = runFiles.Count;
             var lines = Merge(runFiles);
 
-            return new SortResult(lines, skipped, runCount, mergePasses);
+            return new SortResult(lines, _skipped, runCount, _mergePasses);
         }
         finally
         {
@@ -67,7 +67,7 @@ sealed class ExternalSorter(SorterOptions options)
         }
     }
 
-    async Task SplitAsync(List<string> runFiles)
+    private async Task SplitAsync(List<string> runFiles)
     {
         var workerCount = options.Workers ?? Environment.ProcessorCount;
 
@@ -115,7 +115,7 @@ sealed class ExternalSorter(SorterOptions options)
         }
     }
 
-    async Task ReadChunksAsync(
+    private async Task ReadChunksAsync(
         ChannelWriter<(string Path, List<LineRecord> Records)> writer,
         ChannelReader<List<LineRecord>> freeBuffers,
         List<string> runFiles)
@@ -132,7 +132,7 @@ sealed class ExternalSorter(SorterOptions options)
             {
                 if (!LineRecord.TryParse(line, out var record))
                 {
-                    skipped++;
+                    _skipped++;
                     continue;
                 }
 
@@ -158,22 +158,22 @@ sealed class ExternalSorter(SorterOptions options)
         }
     }
 
-    async Task HandOverAsync(ChannelWriter<(string Path, List<LineRecord> Records)> writer, List<LineRecord> chunk, List<string> runFiles)
+    private async Task HandOverAsync(ChannelWriter<(string Path, List<LineRecord> Records)> writer, List<LineRecord> chunk, List<string> runFiles)
     {
         var path = NextRunPath();
         runFiles.Add(path);
         await writer.WriteAsync((path, chunk));
     }
 
-    string NextRunPath() => Path.Combine(options.TempFolder, $"run-{runTag}-{nextRunIndex++:D5}.tmp");
+    private string NextRunPath() => Path.Combine(options.TempFolder, $"run-{_runTag}-{_nextRunIndex++:D5}.tmp");
 
-    void WriteChunk(List<LineRecord> chunk, string path)
+    private void WriteChunk(List<LineRecord> chunk, string path)
     {
         // Sorts the List's own backing array via a Span instead of Array.Sort on a ToArray() copy —
         // Array.Sort needs an array, but chunk never needs to grow again here, so no copy is required.
         CollectionsMarshal.AsSpan(chunk).Sort(LineComparer.Instance);
 
-        using StreamWriter writer = new(path, append: false, Utf8NoBom, BufferSize);
+        using StreamWriter writer = new(path, append: false, _utf8NoBom, BufferSize);
 
         foreach (var record in chunk)
         {
@@ -183,11 +183,11 @@ sealed class ExternalSorter(SorterOptions options)
 
     // Runs are merged in groups of MergeFactor until few enough remain for one final merge, so open
     // file handles and read buffers stay bounded however many runs phase 1 produced.
-    long Merge(List<string> runFiles)
+    private long Merge(List<string> runFiles)
     {
         while (runFiles.Count > options.MergeFactor)
         {
-            mergePasses++;
+            _mergePasses++;
             string[] passInputs = [.. runFiles];
 
             for (var start = 0; start < passInputs.Length; start += options.MergeFactor)
@@ -210,7 +210,7 @@ sealed class ExternalSorter(SorterOptions options)
 
         // Merged into a staging file beside the output and moved into place only when complete, so a failure
         // never leaves a truncated output (or a destroyed input, when both paths are the same).
-        var staging = $"{options.Output}.{runTag}.tmp";
+        var staging = $"{options.Output}.{_runTag}.tmp";
 
         try
         {
@@ -224,14 +224,14 @@ sealed class ExternalSorter(SorterOptions options)
         }
     }
 
-    static long MergeFiles(IReadOnlyList<string> inputs, string outputPath)
+    private static long MergeFiles(IReadOnlyList<string> inputs, string outputPath)
     {
         List<StreamReader> readers = new(inputs.Count);
         PriorityQueue<(LineRecord Record, int Run), LineRecord> queue = new(inputs.Count, LineComparer.Instance);
 
         try
         {
-            using StreamWriter writer = new(outputPath, append: false, Utf8NoBom, BufferSize);
+            using StreamWriter writer = new(outputPath, append: false, _utf8NoBom, BufferSize);
 
             for (var i = 0; i < inputs.Count; i++)
             {
@@ -273,11 +273,11 @@ sealed class ExternalSorter(SorterOptions options)
 
     // SequentialScan hints the OS to read ahead. The FileStream is unbuffered (bufferSize 1) because StreamReader
     // already buffers; the path-based StreamReader constructor sets neither.
-    static StreamReader OpenSequentialReader(string path, bool detectEncodingFromByteOrderMarks) =>
+    private static StreamReader OpenSequentialReader(string path, bool detectEncodingFromByteOrderMarks) =>
         new(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1, FileOptions.SequentialScan),
-            Utf8NoBom, detectEncodingFromByteOrderMarks, BufferSize);
+            _utf8NoBom, detectEncodingFromByteOrderMarks, BufferSize);
 
-    static bool TryReadRecord(StreamReader reader, string path, out LineRecord record)
+    private static bool TryReadRecord(StreamReader reader, string path, out LineRecord record)
     {
         var line = reader.ReadLine();
 
@@ -297,7 +297,7 @@ sealed class ExternalSorter(SorterOptions options)
 
     // No string per record: at hundreds of millions of records that is the dominant allocation.
     // 20 chars fit any long (19 digits plus sign), so TryFormat cannot run out of room.
-    static void WriteRecord(StreamWriter writer, LineRecord record)
+    private static void WriteRecord(StreamWriter writer, LineRecord record)
     {
         Span<char> digits = stackalloc char[20];
         record.Number.TryFormat(digits, out var written, provider: CultureInfo.InvariantCulture);
@@ -308,7 +308,7 @@ sealed class ExternalSorter(SorterOptions options)
         writer.Write('\n');
     }
 
-    static void DeleteTempFiles(List<string> paths)
+    private static void DeleteTempFiles(List<string> paths)
     {
         foreach (var path in paths)
         {

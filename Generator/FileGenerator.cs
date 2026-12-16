@@ -3,18 +3,18 @@ using Shared;
 
 namespace Generator;
 
-record GeneratorOptions(string Output, long SizeBytes, int? Seed);
+internal record GeneratorOptions(string Output, long SizeBytes, int? Seed);
 
-record GenerationResult(long LinesWritten, long BytesWritten);
+internal record GenerationResult(long LinesWritten, long BytesWritten);
 
-sealed class FileGenerator(GeneratorOptions options)
+internal sealed class FileGenerator(GeneratorOptions options)
 {
-    const int BufferSize = 1024 * 1024;
+    private const int BufferSize = 1024 * 1024;
 
-    static readonly string[] TextPool = BuildTextPool();
+    private static readonly string[] _textPool = BuildTextPool();
 
     // No seed means a different file on every run; a seed makes the output reproducible.
-    readonly Random random = options.Seed is int seed ? new Random(seed) : new Random();
+    private readonly Random _random = options.Seed is int seed ? new Random(seed) : new Random();
 
     public GenerationResult Generate()
     {
@@ -28,7 +28,7 @@ sealed class FileGenerator(GeneratorOptions options)
         // Stops at the first line that reaches the target, so the file may overshoot by one line.
         while (bytes < options.SizeBytes)
         {
-            var line = new LineRecord(NextNumber(), TextPool[random.Next(TextPool.Length)]).ToString();
+            var line = new LineRecord(NextNumber(), _textPool[_random.Next(_textPool.Length)]).ToString();
             var byteLength = Encoding.UTF8.GetByteCount(line);
             writer.WriteLine(line);
             bytes += byteLength + 1;
@@ -40,24 +40,24 @@ sealed class FileGenerator(GeneratorOptions options)
 
     // Mostly small numbers like the brief's example. About 1 in 100 gets a random length of 1-19 digits:
     // a uniform draw over the whole long range would be almost always 19 digits and never hit the int boundary.
-    long NextNumber()
+    private long NextNumber()
     {
-        if (random.Next(100) != 0)
+        if (_random.Next(100) != 0)
         {
-            return random.Next(1, 100_000);
+            return _random.Next(1, 100_000);
         }
 
-        var digits = random.Next(1, 20);
+        var digits = _random.Next(1, 20);
         long low = 1;
         for (var i = 1; i < digits; i++)
         {
             low *= 10;
         }
 
-        return random.NextInt64(low, digits == 19 ? long.MaxValue : low * 10);
+        return _random.NextInt64(low, digits == 19 ? long.MaxValue : low * 10);
     }
 
-    static string[] BuildTextPool()
+    private static string[] BuildTextPool()
     {
         string[] special =
         [

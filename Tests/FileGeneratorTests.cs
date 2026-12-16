@@ -154,10 +154,10 @@ public class FileGeneratorTests
         Assert.DoesNotContain((byte)'\r', bytes);
     }
 
-    static GenerationResult Generate(TempWorkspace workspace, long sizeBytes, int? seed) =>
+    private static GenerationResult Generate(TempWorkspace workspace, long sizeBytes, int? seed) =>
         new FileGenerator(new GeneratorOptions(workspace.Output, sizeBytes, seed)).Generate();
 
-    static List<LineRecord> ReadRecords(TempWorkspace workspace)
+    private static List<LineRecord> ReadRecords(TempWorkspace workspace)
     {
         List<LineRecord> records = [];
 

@@ -1,14 +1,14 @@
 namespace Tests;
 
-sealed class TempWorkspace : IDisposable
+internal sealed class TempWorkspace : IDisposable
 {
-    readonly string root = Directory.CreateTempSubdirectory("file-sorting-tests-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("file-sorting-tests-").FullName;
 
-    public string Input => Path.Combine(root, "input.txt");
+    public string Input => Path.Combine(_root, "input.txt");
 
-    public string Output => Path.Combine(root, "output.txt");
+    public string Output => Path.Combine(_root, "output.txt");
 
-    public string Temp => Path.Combine(root, "runs");
+    public string Temp => Path.Combine(_root, "runs");
 
-    public void Dispose() => Directory.Delete(root, recursive: true);
+    public void Dispose() => Directory.Delete(_root, recursive: true);
 }

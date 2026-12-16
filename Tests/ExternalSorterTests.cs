@@ -261,13 +261,13 @@ public class ExternalSorterTests
 
     // FileGenerator is only a source of realistic, varied input here — these tests assert on
     // ExternalSorter's behavior, not on what FileGenerator produces.
-    static void Generate(TempWorkspace workspace, long sizeBytes, int seed) =>
+    private static void Generate(TempWorkspace workspace, long sizeBytes, int seed) =>
         new FileGenerator(new GeneratorOptions(workspace.Input, sizeBytes, seed)).Generate();
 
-    static SortResult Sort(TempWorkspace workspace, long chunkSizeBytes = 1024 * 1024, int mergeFactor = SorterOptions.DefaultMergeFactor) =>
+    private static SortResult Sort(TempWorkspace workspace, long chunkSizeBytes = 1024 * 1024, int mergeFactor = SorterOptions.DefaultMergeFactor) =>
         new ExternalSorter(new SorterOptions(workspace.Input, workspace.Output, workspace.Temp, chunkSizeBytes, MergeFactor: mergeFactor)).Sort();
 
-    static void AssertOrdered(string path)
+    private static void AssertOrdered(string path)
     {
         LineRecord? previous = null;
 
@@ -288,7 +288,7 @@ public class ExternalSorterTests
 
     // Same multiset of lines, so nothing was lost, duplicated or invented; ordinal sorting of both
     // sides makes the comparison independent of the order under test.
-    static void AssertSameLines(string inputPath, string outputPath)
+    private static void AssertSameLines(string inputPath, string outputPath)
     {
         List<string> expected = [.. File.ReadLines(inputPath)
             .Where(line => LineRecord.TryParse(line, out _))
