@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
 using Shared;
+using Sorter.Split;
 
 namespace Sorter;
 
@@ -72,7 +73,7 @@ internal sealed class ExternalSorter(SorterOptions options)
         var workerCount = options.Workers ?? Environment.ProcessorCount;
 
         var channel =
-            Channel.CreateBounded<(string Path, List<LineRecord> Records)>(
+            Channel.CreateBounded<RunChunk>(
                 new BoundedChannelOptions(ChannelCapacity)
                 {
                     FullMode = BoundedChannelFullMode.Wait,
@@ -90,11 +91,11 @@ internal sealed class ExternalSorter(SorterOptions options)
             {
                 try
                 {
-                    await foreach (var (path, records) in channel.Reader.ReadAllAsync())
+                    await foreach (var chunk in channel.Reader.ReadAllAsync())
                     {
-                        WriteChunk(records, path);
-                        records.Clear();
-                        freeBuffers.Writer.TryWrite(records);
+                        WriteChunk(chunk.Records, chunk.Path);
+                        chunk.Records.Clear();
+                        freeBuffers.Writer.TryWrite(chunk.Records);
                     }
                 }
                 catch (Exception ex)
@@ -116,7 +117,7 @@ internal sealed class ExternalSorter(SorterOptions options)
     }
 
     private async Task ReadChunksAsync(
-        ChannelWriter<(string Path, List<LineRecord> Records)> writer,
+        ChannelWriter<RunChunk> writer,
         ChannelReader<List<LineRecord>> freeBuffers,
         List<string> runFiles)
     {
@@ -158,11 +159,11 @@ internal sealed class ExternalSorter(SorterOptions options)
         }
     }
 
-    private async Task HandOverAsync(ChannelWriter<(string Path, List<LineRecord> Records)> writer, List<LineRecord> chunk, List<string> runFiles)
+    private async Task HandOverAsync(ChannelWriter<RunChunk> writer, List<LineRecord> chunk, List<string> runFiles)
     {
         var path = NextRunPath();
         runFiles.Add(path);
-        await writer.WriteAsync((path, chunk));
+        await writer.WriteAsync(new RunChunk(path, chunk));
     }
 
     private string NextRunPath() => Path.Combine(options.TempFolder, $"run-{_runTag}-{_nextRunIndex++:D5}.tmp");
