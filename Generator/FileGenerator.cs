@@ -9,9 +9,13 @@ internal readonly record struct GeneratedBlock(ReadOnlyMemory<byte> Bytes, int L
 
 internal sealed class FileGenerator(GeneratorOptions options)
 {
-    // The 1 GB benchmarks favored 4 MB blocks; recycling bounds their memory cost.
+    // Chosen from 1 GB runs with fresh arrays, where 4 MB was 14–26% faster than 1 MB; recycling came later.
     internal const int BlockSizeBytes = 4 * 1024 * 1024;
+
+    // The writer targets an in-memory block, so its buffer only stages encoding; there is no I/O to batch.
     private const int StreamWriterBufferChars = 1024;
+
+    // Nineteen digits plus a sign fit every long.
     private const int MaximumNumberChars = 20;
 
     private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);

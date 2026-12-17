@@ -15,7 +15,7 @@ dotnet test
 dotnet test --filter "Category=Unit"
 ```
 
-Generate a file. `--size` accepts bytes or a `KB`/`MB`/`GB` suffix; `--seed` is optional and repeatable.
+Generate a file. `--size` accepts bytes or a `KB`/`MB`/`GB` suffix; `--seed` is optional and makes the output reproducible.
 
 ```bash
 dotnet run -c Release --project Generator -- --output data.txt --size 1GB --seed 42
@@ -37,7 +37,7 @@ dotnet run -c Release --project Sorter -- --input data.txt --output sorted.txt
 | `--workers` | `min(cores, 4)` | Workers sorting chunks in phase 1 |
 | `--merge-factor` | `64` | Maximum runs opened for one merge |
 
-The Sorter reports line count, run count, merge passes, and workers. Malformed input lines are skipped and counted; the total is reported once at the end. Ctrl+C cancels generation or sorting with exit code 130. Sort cancellation removes run/staging files and leaves an existing output unchanged.
+The Sorter reports line count, run count, merge passes, and workers. Malformed input lines are skipped and counted; the total is reported once at the end. Ctrl+C cancels generation or sorting with exit code 130. Both programs write to a staging file beside the destination and move it into place only on success, so cancellation or failure removes temp files and leaves an existing output unchanged.
 
 ## Project and test structure
 
@@ -70,13 +70,13 @@ Phase 2 intentionally stays single-reader/single-writer. Parallel reads on one d
 
 **Byte-bounded chunks.** Line lengths vary, so phase 1 counts UTF-8 bytes rather than records. A line may take a chunk slightly over its target budget.
 
-**Sorter memory.** Chunk memory is the dominant phase-1 cost: approximately `chunkSize × (workers + channel capacity)` record lists, with parsed strings/objects making actual memory greater than input bytes. Phase 2 holds one reader buffer per open run, bounded by `merge-factor`, plus the writer buffer and one current record per run. Buffer sizes are centralized in `SorterBufferSizes`.
+**Sorter memory.** Chunk memory is the dominant phase-1 cost: approximately `chunkSize × (workers + channel capacity + 1)` record lists (the extra chunk is the one the reader is filling), with parsed strings/objects making actual memory greater than input bytes. Phase 2 holds one reader buffer per open run, bounded by `merge-factor`, plus the writer buffer and one current record per run. Buffer sizes are centralized in `SorterBufferSizes`. `RecordWriter` and `StreamWriter` each keep a 64K-char buffer on purpose: a small `StreamWriter` buffer would turn each `RecordWriter` flush into many small writes.
 
 **Why async I/O.** Async does not make sequential disk I/O intrinsically faster. It provides consistent async flow through the worker/channel pipeline, cooperative cancellation, and avoids dedicating blocked pool threads to file operations. Chunk sorting itself remains synchronous CPU work inside worker tasks.
 
-**Generator blocks and reproducibility.** The producer draws block seeds serially from one master `Random`, then submits tasks to a bounded channel sized to the worker count. The writer awaits and writes blocks in channel order, so output is byte-identical across worker counts for the same seed. Each block uses a `MemoryStream` over a reusable byte array; after the write completes, that array goes back to the free-buffer channel. At most `workers` blocks are being generated/queued and one block is being written, bounding retained block storage to approximately `BlockSize × (workers + 1)` (apart from runtime/recording overhead). The selected `BlockSize` is 4 MB, based on the measurements below. Output is at least the requested size; each block can overshoot its budget by at most one complete line.
+**Generator blocks and reproducibility.** The producer draws block seeds serially from one master `Random`, then submits tasks to a bounded channel sized to the worker count. The writer awaits and writes blocks in channel order, so output is byte-identical across worker counts for the same seed. Each block uses a `MemoryStream` over a reusable byte array; after the write completes, that array goes back to the free-buffer channel. A `SemaphoreSlim(workers)` limits blocks being generated at once to `workers`. The channel limits blocks held in memory to `workers` queued plus the one being written, so retained block storage is approximately `BlockSize × (workers + 1)` plus runtime overhead. The selected `BlockSize` is 4 MB: in 1 GB runs that allocated a fresh array per block, 4 MB was 14–26% faster than 1 MB; recycling was added afterwards. Output is at least the requested size; each block can overshoot its budget by at most one complete line.
 
-**Default Generator workers.** The measured 1 GB runs favored four over ten workers at both block sizes on this 10-core machine. The default is therefore `min(Environment.ProcessorCount, 4)`; callers can override it if their environment or workload differs.
+**Default Generator workers.** The measured 1 GB runs favored four over one and ten workers, both before and after generation was bounded by the semaphore, on this 10-core machine. The default is therefore `min(Environment.ProcessorCount, 4)`; callers can override it if their environment or workload differs.
 
 ## Benchmarks
 
@@ -95,8 +95,13 @@ Machine: Apple M4 MacBook Air, 10 CPU cores, 24 GB RAM, internal SSD, macOS 15.6
 | New, 4 MB (recycled buffers) | 1 | 1.76 s | 60.7 MiB |
 | New, 4 MB (recycled buffers) | 4 | 1.16 s | 72.8 MiB |
 | New, 4 MB (recycled buffers) | 10 | 1.23 s | 96.0 MiB |
+| New, 4 MB, bounded generation (`540022d`) | 1 | 2.30 s | 59.8 MiB |
+| New, 4 MB, bounded generation (`540022d`) | 4 | 1.41 s | 72.8 MiB |
+| New, 4 MB, bounded generation (`540022d`) | 10 | 1.55 s | 97.8 MiB |
 
-The 1 MB timings/RSS were measured before buffer recycling; the 4 MB measurements include recycling, so they are not a controlled block-size-only comparison. The selected 4 MB setting follows the earlier benchmark results and keeps the larger buffers within a practical measured RSS on this machine. The seeded 4 MB output hash is `401c5ac7f20dcaf28c756c33b89c6301d595876860b9314a84f51ac30e5e97c5`; its bytes match across 1, 4, and 10 workers. Buffer recycling reduced peak RSS to near the block-buffer budget plus runtime overhead; the former fresh-array approach was several times higher.
+The 1 MB timings/RSS were measured before buffer recycling; the 4 MB measurements include recycling, so they are not a controlled block-size-only comparison. The selected 4 MB setting follows the earlier benchmark results and keeps the larger buffers within a practical measured RSS on this machine. The seeded 4 MB output hash is `401c5ac7f20dcaf28c756c33b89c6301d595876860b9314a84f51ac30e5e97c5`; its bytes match across 1, 4, and 10 workers. Buffer recycling reduced peak RSS to near the block-buffer budget plus runtime overhead: with 4 workers and 4 MB blocks, 142 MiB with fresh arrays vs. about 73 MiB recycled.
+
+The bounded-generation rows were measured after `--workers N` stopped allowing N + 1 concurrent blocks. Peak RSS is unchanged. The single-worker time rose because one worker previously meant two concurrent blocks. Four workers remain the fastest, but these runs were noisy (4 workers: 1.04–1.98 s), so the medians are only indicative. The output hash is unchanged and still identical across 1, 4, and 10 workers.
 
 ### Sorter, old vs. async
 
@@ -109,17 +114,19 @@ The new Sorter was about 12% slower in this sample, with about 180 MiB lower med
 
 ## Behavior tests
 
-The tests assert observable properties, not type existence. Sorter integration coverage checks ordered `(Text, Number)` output and that output is a permutation of all valid input lines. Other cases include empty input, one line, shared-text numeric tie-breaks, multi-run and multi-pass merges, malformed input counts, output preservation on failure/cancellation, run cleanup, and concurrent sorts sharing a temp folder. Generator coverage includes well-formed output, counts/bytes, the per-block size contract, same-seed determinism across worker counts, number/text distribution, UTF-8 without BOM, cancellation, and the Generator-to-Sorter pipeline. Unit coverage exercises `SizeParser`, `ChunkReader`, `KWayMerger`, `RecordWriter`, and `GenerateBlock` without disk access.
+The tests assert observable properties, not type existence. Sorter integration coverage checks ordered `(Text, Number)` output and that output is a permutation of all valid input lines. Other cases include empty input, one line, shared-text numeric tie-breaks, multi-run and multi-pass merges, malformed input counts, output preservation on failure/cancellation, run cleanup, and concurrent sorts sharing a temp folder. Generator coverage includes well-formed output, counts/bytes, the per-block size contract, same-seed determinism across worker counts, number/text distribution, UTF-8 without BOM, cancellation after the first block reaches disk (existing output kept, staging file removed), and the Generator-to-Sorter pipeline. Unit coverage exercises `SizeParser`, `ChunkReader`, `KWayMerger`, `RecordWriter` (including records that land exactly on its buffer boundaries), and `GenerateBlock` without disk access.
 
 ## Review follow-up
 
-| Review point | Change | Commit | Trade-off |
+| Review point | Change | Commits | Trade-off |
 |---|---|---|---|
-| #1–#2: Generator behavior and determinism | Ordered bounded async block writer, cancellation, seeded block assignment | `f95c2d2` | More orchestration than a single writer; work stays ordered for reproducibility |
-| #3–#4: Sorter async I/O and cancellation | Async reads/writes through split and merge, buffered records, Ctrl+C cancellation | `2e0f734` | Measured slower sequential throughput; gains are cancellation and non-blocking I/O flow |
-| #5: ExternalSorter complexity | Split, merge, run-file ownership, options, and record writing separated into focused concrete components | `0aaf8ab` | More files, but each phase is independently testable |
+| #1: Generator sync I/O and buffer size | Async `FileStream` writes of whole 4 MB blocks; staging file so cancellation keeps existing output; constant comments state why each size was chosen | `f95c2d2`, follow-up `540022d` | A block may overshoot its budget by one line; output is at least the requested size |
+| #2: Generator parallelism | Blocks generated in parallel and written in order; concurrency bounded to `--workers` by a semaphore; one worker default | `f95c2d2`, follow-ups `540022d`, `3dc506c` | More orchestration than a single writer; ordering keeps seeded output identical across worker counts |
+| #3: `GetAwaiter().GetResult()` | Removed the blocking wait on the split phase in `ExternalSorter`; `SortAsync`/`GenerateAsync` are awaited end to end from the async entry points, with Ctrl+C cancellation | `2e0f734` | None beyond async signatures throughout |
+| #4: Sync I/O in async code | Async reads/writes through split and merge with `FileOptions.Asynchronous`; one shared run-file stream helper | `2e0f734`, follow-up `3dc506c` | Measured about 12% slower sequential throughput; gains are cancellation and non-blocking I/O flow |
+| #5: ExternalSorter complexity | Split, merge, run-file ownership, options, and record writing separated into focused concrete components; static `KWayMerger`; one Sorter worker default in `SorterOptions` | `0aaf8ab`, follow-up `3dc506c` | More files, but each phase is independently testable |
 | #6: Chunk tuple | Replaced tuple with `RunChunk` | `242f9f7` | Adds a small named type to clarify the channel contract |
-| #7: Test quality and isolation | One test project organized into disk-free Unit and file-backed Integration folders | `0b40883` | Integration tests are slower and should be filtered when iterating on pure logic |
+| #7: Test quality and isolation | Disk-free Unit and file-backed Integration folders; multi-block generator tests, `RecordWriter` boundary tests, realistic cancellation test, duplicates removed | `0b40883`, follow-ups `540022d`, `3dc506c` | Integration tests are slower and should be filtered when iterating on pure logic |
 | #8: Style enforcement | Root `.editorconfig`, explicit accessibility, field naming, and build-time style enforcement | `6882935` | Naming rules require a small amount of extra syntax but make conventions enforceable |
 
 ## AI assistance
