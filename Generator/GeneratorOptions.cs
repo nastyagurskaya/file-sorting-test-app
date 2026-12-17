@@ -6,7 +6,7 @@ internal record GeneratorOptions(
     int? Seed,
     int? Workers = null)
 {
-    // The cap keeps block memory (2 × workers × BlockSize) independent of the core count; 4 vs 10 was within noise here.
+    // The cap keeps block memory (2 × workers × BlockSize) independent of the core count; more workers can be faster.
     public int WorkerCount => Workers ?? Math.Min(Environment.ProcessorCount, 4);
 }
 
