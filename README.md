@@ -70,41 +70,31 @@ Phase 2 intentionally stays single-reader/single-writer. Parallel reads on one d
 
 **Byte-bounded chunks.** Line lengths vary, so phase 1 counts UTF-8 bytes rather than records. A line may take a chunk slightly over its target budget.
 
-**Sorter memory.** Chunk memory is the dominant phase-1 cost: approximately `chunkSize × (workers + channel capacity + 1)` record lists (the extra chunk is the one the reader is filling), with parsed strings/objects making actual memory greater than input bytes. Phase 2 holds one reader buffer per open run, bounded by `merge-factor`, plus the writer buffer and one current record per run. Buffer sizes are centralized in `SorterBufferSizes`. `RecordWriter` and `StreamWriter` each keep a 64K-char buffer on purpose: a small `StreamWriter` buffer would turn each `RecordWriter` flush into many small writes.
+**Sorter memory.** Chunk memory is the dominant phase-1 cost: approximately `chunkSize × (workers + channel capacity + 1)` record lists (the extra chunk is the one the reader is filling), with parsed strings/objects making actual memory greater than input bytes. Phase 2 holds one reader buffer per open run, bounded by `merge-factor`, plus the writer buffer and one current record per run. In the 1 GB benchmark below, 4 workers (7 × 64 MB chunks, 448 MiB of input bytes) peaked at about 2.1 GB RSS, roughly 4.7× the chunk bytes, because of UTF-16 strings, object headers, and the record list. Buffer sizes are centralized in `SorterBufferSizes`. `RecordWriter` and `StreamWriter` each keep a 64K-char buffer on purpose: a small `StreamWriter` buffer would turn each `RecordWriter` flush into many small writes.
 
 **Why async I/O.** Async does not make sequential disk I/O intrinsically faster. It provides consistent async flow through the worker/channel pipeline, cooperative cancellation, and avoids dedicating blocked pool threads to file operations. Chunk sorting itself remains synchronous CPU work inside worker tasks.
 
-**Generator batches and reproducibility.** The Generator works in ordered batches of up to `workers` blocks. Block seeds come from one master `Random` in block order, and each block's budget depends only on its index (the last block gets the remainder), so output is byte-identical across worker counts for the same seed. A batch starts one `Task.Run` per block and is awaited with `Task.WhenAll`, so exactly `workers` generations run at once (fewer only in a final partial batch). When a batch completes, the next one starts generating while the completed batch is written block by block. Two sets of `workers` preallocated `MemoryStream`s (capacity `BlockSize` plus one maximum line) alternate between generating and writing, which bounds block memory at `2 × workers × BlockSize`. The trade-off is a batch barrier: the next batch waits for the slowest block of the current one, in exchange for concurrency and memory limits that are visible in the code. The selected `BlockSize` is 4 MB: in 1 GB runs of an earlier pipeline that allocated a fresh array per block, 4 MB was 14–26% faster than 1 MB. Output is at least the requested size; each block can overshoot its budget by at most one complete line.
+**Generator batches and reproducibility.** The Generator works in ordered batches of up to `workers` blocks. Block seeds come from one master `Random` in block order, and each block's budget depends only on its index (the last block gets the remainder), so output is byte-identical across worker counts for the same seed. A batch starts one `Task.Run` per block and is awaited with `Task.WhenAll`, so exactly `workers` generations run at once (fewer only in a final partial batch). When a batch completes, the next one starts generating while the completed batch is written block by block. Two sets of up to `workers` preallocated `MemoryStream`s (each sized to one block plus one maximum line, so small outputs allocate less) alternate between generating and writing, which bounds block memory at `2 × workers × BlockSize`. The trade-off is a batch barrier: the next batch waits for the slowest block of the current one, in exchange for concurrency and memory limits that are visible in the code. The selected `BlockSize` is 4 MB: on this pipeline at 4 workers it was about 19% faster than 1 MB (1.03 s vs. 1.27 s median) for about 21 MiB more peak RSS. Output is at least the requested size; each block can overshoot its budget by at most one complete line.
 
-**Default Generator workers.** The measured 1 GB runs favored four over one and ten workers for every Generator pipeline measured on this 10-core machine. The default is therefore `min(Environment.ProcessorCount, 4)`; callers can override it if their environment or workload differs.
+**Default Generator workers.** The default is `min(Environment.ProcessorCount, 4)`, and the cap is set by memory, not speed. On this 10-core machine, 4 and 10 workers differed by about 9% in alternating runs, and which one was faster flipped between sessions. Without the cap, block memory (`2 × workers × BlockSize`) grows with the core count: 512 MB of buffers on a 64-core machine. This is the same reason the Sorter caps its default. `--workers` overrides it.
 
 ## Benchmarks
 
-Measurements use Release apphosts directly (not `dotnet run`) and `/usr/bin/time -l`; each configuration ran three times and the table reports median elapsed time and median maximum resident set size. Inputs use seed 42. The Generator target is 1 GB; the old and new Generator outputs are not expected to match. For the Sorter comparison, both versions sort the same new-Generator 4 MB-block output, 1,073,744,449 bytes (50,740,188 lines). Sort runs use `--workers 4`, default 64 MB chunks, and default merge factor. Results are warm-cache measurements and one-machine observations, not promises of speedup on other storage/workloads.
+Measurements use Release apphosts directly (not `dotnet run`) and `/usr/bin/time -l`; each configuration ran three times and the tables report median elapsed time (the Generator table also its min–max range) and median maximum resident set size. Inputs use seed 42. The Generator target is 1 GB; the old and new Generator outputs are not expected to match. For the Sorter comparison, both versions sort the same new-Generator 4 MB-block output, 1,073,744,449 bytes (50,740,188 lines). Sort runs use `--workers 4`, default 64 MB chunks, and default merge factor. Results are warm-cache measurements and one-machine observations, not promises of speedup on other storage/workloads.
 
 Machine: Apple M4 MacBook Air, 10 CPU cores, 24 GB RAM, internal SSD, macOS 15.6.1, .NET SDK 10.0.400 / runtime 10.0.11.
 
 ### Generator
 
-| Version / block size | Workers | Median time | Median peak RSS |
+| Version / block size | Workers | Median time (min–max) | Median peak RSS |
 |---|---:|---:|---:|
-| Old (`790d069`) | — | 2.32 s | 50.0 MiB |
-| Channel pipeline, 1 MB | 1 | 1.74 s | 63.6 MiB |
-| Channel pipeline, 1 MB | 4 | 1.39 s | 74.9 MiB |
-| Channel pipeline, 1 MB | 10 | 1.82 s | 109.7 MiB |
-| Channel pipeline, 4 MB (`f95c2d2`) | 1 | 1.76 s | 60.7 MiB |
-| Channel pipeline, 4 MB (`f95c2d2`) | 4 | 1.16 s | 72.8 MiB |
-| Channel pipeline, 4 MB (`f95c2d2`) | 10 | 1.23 s | 96.0 MiB |
-| Channel pipeline, 4 MB, bounded (`540022d`) | 1 | 2.30 s | 59.8 MiB |
-| Channel pipeline, 4 MB, bounded (`540022d`) | 4 | 1.41 s | 72.8 MiB |
-| Channel pipeline, 4 MB, bounded (`540022d`) | 10 | 1.55 s | 97.8 MiB |
-| Batch pipeline, 4 MB (this commit) | 1 | 2.17 s | 58.9 MiB |
-| Batch pipeline, 4 MB (this commit) | 4 | 0.95 s | 83.8 MiB |
-| Batch pipeline, 4 MB (this commit) | 10 | 1.47 s | 132.4 MiB |
+| Old (`790d069`) | — | 2.22 s (2.21–2.91) | 50.4 MiB |
+| Batch, 1 MB | 4 | 1.27 s (1.20–1.48) | 62.7 MiB |
+| Batch, 4 MB | 1 | 2.18 s (2.15–3.38) | 59.0 MiB |
+| Batch, 4 MB | 4 | 1.03 s (0.96–1.34) | 84.0 MiB |
+| Batch, 4 MB | 10 | 0.75 s (0.75–0.81) | 131.4 MiB |
 
-The 1 MB rows were measured on an earlier version of the channel pipeline, so they are not a controlled block-size-only comparison. The seeded 4 MB output hash is `401c5ac7f20dcaf28c756c33b89c6301d595876860b9314a84f51ac30e5e97c5`; its bytes match across 1, 4, and 10 workers for every 4 MB pipeline, including the batch pipeline.
-
-The batch pipeline was the fastest at 4 workers (0.95 s median vs. 1.16 s and 1.41 s for the two channel-pipeline versions), and its runs were tighter (0.92–1.04 s vs. 1.04–1.98 s). Its peak RSS is higher (about 84 vs. 73 MiB at 4 workers, 132 vs. 98 MiB at 10) because it keeps two full buffer sets, as its `2 × workers × BlockSize` bound states.
+All rows were measured in one session, the Batch rows on the current code. Generator runs take about 1 s, so they are sensitive to page-cache and SSD noise. An earlier channel-based design (`540022d`) measured 1.41 s at 4 workers. The seeded 4 MB output hash is `401c5ac7f20dcaf28c756c33b89c6301d595876860b9314a84f51ac30e5e97c5`; its bytes match across 1, 4, and 10 workers.
 
 ### Sorter, old vs. async
 
@@ -123,8 +113,8 @@ The tests assert observable properties, not type existence. Sorter integration c
 
 | Review point | Change | Commits | Trade-off |
 |---|---|---|---|
-| #1: Generator sync I/O and buffer size | Async `FileStream` writes of whole 4 MB blocks from preallocated buffers; cancellation or failure deletes the partial output; constant comments state why each size was chosen | `f95c2d2`, follow-ups `540022d`, (this commit) | Batch barrier vs. simpler bounds; a block may overshoot its budget by one line |
-| #2: Generator parallelism | Ordered batches of `workers` blocks generated with `Task.WhenAll`; the next batch generates while the previous one is written; one worker default | `f95c2d2`, follow-ups `540022d`, `3dc506c`, (this commit) | Batch barrier vs. simpler bounds: a batch waits for its slowest block, but concurrency and memory limits are explicit |
+| #1: Generator sync I/O and buffer size | Async `FileStream` writes of whole 4 MB blocks from preallocated buffers; cancellation or failure deletes the partial output; constant comments state why each size was chosen | `f95c2d2`, follow-ups `540022d`, `39462fc` | Batch barrier vs. simpler bounds; a block may overshoot its budget by one line |
+| #2: Generator parallelism | Ordered batches of `workers` blocks generated with `Task.WhenAll`; the next batch generates while the previous one is written; a single default definition | `f95c2d2`, follow-ups `540022d`, `3dc506c`, `39462fc` | Batch barrier vs. simpler bounds: a batch waits for its slowest block, but concurrency and memory limits are explicit |
 | #3: `GetAwaiter().GetResult()` | Removed the blocking wait on the split phase in `ExternalSorter`; `SortAsync`/`GenerateAsync` are awaited end to end from the async entry points, with Ctrl+C cancellation | `2e0f734` | None beyond async signatures throughout |
 | #4: Sync I/O in async code | Async reads/writes through split and merge with `FileOptions.Asynchronous`; one shared run-file stream helper | `2e0f734`, follow-up `3dc506c` | Measured about 12% slower sequential throughput; gains are cancellation and non-blocking I/O flow |
 | #5: ExternalSorter complexity | Split, merge, run-file ownership, options, and record writing separated into focused concrete components; static `KWayMerger`; one Sorter worker default in `SorterOptions` | `0aaf8ab`, follow-up `3dc506c` | More files, but each phase is independently testable |

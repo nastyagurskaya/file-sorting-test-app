@@ -64,7 +64,7 @@ internal sealed class RunFiles(string tempFolder)
                 FileAccess.Write,
                 FileShare.None,
                 SorterBufferSizes.FileStreamBytes,
-                FileOptions.Asynchronous | FileOptions.SequentialScan),
+                FileOptions.Asynchronous),
             _utf8NoBom,
             SorterBufferSizes.WriterChars);
 }

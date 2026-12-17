@@ -6,7 +6,7 @@ internal record GeneratorOptions(
     int? Seed,
     int? Workers = null)
 {
-    // Four workers beat ten in the three-run 1 GB medians for both measured block sizes.
+    // The cap keeps block memory (2 × workers × BlockSize) independent of the core count; 4 vs 10 was within noise here.
     public int WorkerCount => Workers ?? Math.Min(Environment.ProcessorCount, 4);
 }
 

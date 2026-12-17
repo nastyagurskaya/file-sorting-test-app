@@ -2,7 +2,7 @@ namespace Generator;
 
 internal sealed class FileGenerator(GeneratorOptions options)
 {
-    // Chosen from 1 GB runs of an earlier fresh-array pipeline, where 4 MB was 14–26% faster than 1 MB.
+    // At 4 workers on 1 GB, 4 MB blocks were about 19% faster than 1 MB for about 21 MiB more peak RSS.
     internal const int BlockSizeBytes = 4 * 1024 * 1024;
 
     public async Task<GenerationResult> GenerateAsync(CancellationToken cancellationToken = default)
@@ -14,8 +14,10 @@ internal sealed class FileGenerator(GeneratorOptions options)
         Random masterRandom = options.Seed is int seed ? new Random(seed) : new Random();
         var blockCount = (options.SizeBytes + BlockSizeBytes - 1) / BlockSizeBytes;
         // Two buffer sets bound block memory to 2 × workers × BlockSize; a full batch runs exactly `workers` generations.
-        var writing = CreateBuffers(workers);
-        var generating = CreateBuffers(workers);
+        var streamsPerSet = (int)Math.Min(workers, blockCount);
+        var streamCapacity = (int)Math.Min(BlockSizeBytes, options.SizeBytes) + BlockGenerator.MaximumLineBytes;
+        var writing = CreateBuffers(streamsPerSet, streamCapacity);
+        var generating = CreateBuffers(streamsPerSet, streamCapacity);
         long lines = 0;
         long bytes = 0;
 
@@ -25,7 +27,7 @@ internal sealed class FileGenerator(GeneratorOptions options)
             FileAccess.Write,
             FileShare.None,
             bufferSize: 0,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+            FileOptions.Asynchronous);
         var batchSize = (int)Math.Min(workers, blockCount);
         var batch = GenerateBatch(generating, firstBlock: 0, batchSize, masterRandom, cancellationToken);
 
@@ -83,13 +85,13 @@ internal sealed class FileGenerator(GeneratorOptions options)
         return Task.WhenAll(blocks);
     }
 
-    private static MemoryStream[] CreateBuffers(int count)
+    private static MemoryStream[] CreateBuffers(int count, int capacity)
     {
         var buffers = new MemoryStream[count];
 
         for (var i = 0; i < count; i++)
         {
-            buffers[i] = new MemoryStream(BlockSizeBytes + BlockGenerator.MaximumLineBytes);
+            buffers[i] = new MemoryStream(capacity);
         }
 
         return buffers;
