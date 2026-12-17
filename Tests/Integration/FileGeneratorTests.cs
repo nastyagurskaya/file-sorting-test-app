@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using Generator;
 using Shared;
@@ -18,15 +19,15 @@ public class FileGeneratorTests
     }
 
     [Fact]
-    public async Task ReplacesExistingOutputAndRemovesStagingFile()
+    public async Task ReplacesALongerExistingOutput()
     {
         using TempWorkspace workspace = new();
-        File.WriteAllText(workspace.Output, "existing output");
+        File.WriteAllText(workspace.Output, new string('x', 64 * 1024));
 
         var result = await Generate(workspace, sizeBytes: 32 * 1024, seed: 42);
 
         Assert.Equal(result.BytesWritten, new FileInfo(workspace.Output).Length);
-        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(workspace.Output)!, "output.txt.*.tmp"));
+        Assert.Equal(result.LinesWritten, ReadRecords(workspace).Count);
     }
 
     [Fact]
@@ -58,18 +59,23 @@ public class FileGeneratorTests
         Assert.Equal(File.ReadAllBytes(first.Output), File.ReadAllBytes(second.Output));
     }
 
+    // Three blocks: one worker runs three full batches, two workers a full and a partial batch, four workers
+    // one partial batch.
     [Fact]
     public async Task SameSeedProducesIdenticalOutputAcrossWorkerCounts()
     {
-        using TempWorkspace singleWorker = new();
-        using TempWorkspace fourWorkers = new();
-
         const long size = (2L * FileGenerator.BlockSizeBytes) + (1024 * 1024);
+        List<string> hashes = [];
 
-        await Generate(singleWorker, size, seed: 42, workers: 1);
-        await Generate(fourWorkers, size, seed: 42, workers: 4);
+        foreach (var workers in new[] { 1, 2, 4 })
+        {
+            using TempWorkspace workspace = new();
+            await Generate(workspace, size, seed: 42, workers);
+            await using var file = File.OpenRead(workspace.Output);
+            hashes.Add(Convert.ToHexString(await SHA256.HashDataAsync(file)));
+        }
 
-        Assert.Equal(File.ReadAllBytes(singleWorker.Output), File.ReadAllBytes(fourWorkers.Output));
+        Assert.Single(hashes.Distinct());
     }
 
     [Fact]
@@ -171,31 +177,24 @@ public class FileGeneratorTests
         Assert.DoesNotContain((byte)'\r', bytes);
     }
 
+    // FileSystemWatcher on macOS reports the file's creation but not its writes, so the test polls the length.
     [Fact]
-    public async Task CancellationAfterTheFirstBlockKeepsExistingOutputAndRemovesStagingFile()
+    public async Task CancellationAfterTheFirstBlockLeavesNoOutputFile()
     {
         using TempWorkspace workspace = new();
-        File.WriteAllText(workspace.Output, "existing output");
-        var outputFolder = Path.GetDirectoryName(workspace.Output)!;
         using CancellationTokenSource cancellation = new();
-        using FileSystemWatcher watcher = new(outputFolder, "output.txt.*.tmp")
-        {
-            NotifyFilter = NotifyFilters.Size,
-            EnableRaisingEvents = true
-        };
-        TaskCompletionSource blockWritten = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        watcher.Changed += (_, _) =>
-        {
-            cancellation.Cancel();
-            blockWritten.TrySetResult();
-        };
         FileGenerator generator = new(new GeneratorOptions(workspace.Output, 1L << 30, 42, Workers: 1));
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => generator.GenerateAsync(cancellation.Token));
-        await blockWritten.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var generation = generator.GenerateAsync(cancellation.Token);
+        while (!generation.IsCompleted && new FileInfo(workspace.Output) is not { Exists: true, Length: > 0 })
+        {
+            await Task.Delay(1);
+        }
 
-        Assert.Equal("existing output", File.ReadAllText(workspace.Output));
-        Assert.Empty(Directory.GetFiles(outputFolder, "output.txt.*.tmp"));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => generation);
+        Assert.False(File.Exists(workspace.Output), "A cancelled generation left a partial output file.");
     }
 
     private static Task<GenerationResult> Generate(

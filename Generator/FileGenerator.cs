@@ -1,272 +1,97 @@
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading.Channels;
-using Shared;
-
 namespace Generator;
-
-internal readonly record struct GeneratedBlock(ReadOnlyMemory<byte> Bytes, int Lines);
 
 internal sealed class FileGenerator(GeneratorOptions options)
 {
-    // Chosen from 1 GB runs with fresh arrays, where 4 MB was 14–26% faster than 1 MB; recycling came later.
+    // Chosen from 1 GB runs of an earlier fresh-array pipeline, where 4 MB was 14–26% faster than 1 MB.
     internal const int BlockSizeBytes = 4 * 1024 * 1024;
-
-    // The writer targets an in-memory block, so its buffer only stages encoding; there is no I/O to batch.
-    private const int StreamWriterBufferChars = 1024;
-
-    // Nineteen digits plus a sign fit every long.
-    private const int MaximumNumberChars = 20;
-
-    private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-    private static readonly string[] _textPool = BuildTextPool();
-    private static readonly int _maximumLineBytes = MaximumNumberChars + LineRecord.Separator.Length +
-        Encoding.UTF8.GetMaxByteCount(_textPool.Max(text => text.Length)) + 1;
 
     public async Task<GenerationResult> GenerateAsync(CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(options.SizeBytes);
-        var workerCount = options.WorkerCount;
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount, nameof(options.Workers));
+        var workers = options.WorkerCount;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workers, nameof(options.Workers));
 
-        using CancellationTokenSource linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        // The semaphore caps blocks being generated at workers; the channel caps blocks held in memory at
-        // workers queued plus the one being written.
-        using SemaphoreSlim generationSlots = new(workerCount, workerCount);
-        var channel = Channel.CreateBounded<Task<GeneratedBlock>>(
-            new BoundedChannelOptions(workerCount)
-            {
-                FullMode = BoundedChannelFullMode.Wait,
-                SingleWriter = true,
-                SingleReader = true
-            });
-        var freeBuffers = Channel.CreateUnbounded<byte[]>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-        var staging = $"{options.Output}.{Guid.NewGuid().ToString("N")[..8]}.tmp";
+        Random masterRandom = options.Seed is int seed ? new Random(seed) : new Random();
+        var blockCount = (options.SizeBytes + BlockSizeBytes - 1) / BlockSizeBytes;
+        // Two buffer sets bound block memory to 2 × workers × BlockSize; a full batch runs exactly `workers` generations.
+        var writing = CreateBuffers(workers);
+        var generating = CreateBuffers(workers);
+        long lines = 0;
+        long bytes = 0;
 
-        var producer = ProduceBlocksAsync(channel.Writer, freeBuffers.Reader, generationSlots, linkedCancellation.Token);
-        try
-        {
-            var result = await WriteBlocksAsync(channel.Reader, freeBuffers.Writer, staging, linkedCancellation.Token);
-            await producer;
-            linkedCancellation.Token.ThrowIfCancellationRequested();
-            File.Move(staging, options.Output, overwrite: true);
-            return result;
-        }
-        catch
-        {
-            linkedCancellation.Cancel();
-            try
-            {
-                await producer;
-            }
-            catch (OperationCanceledException) when (linkedCancellation.IsCancellationRequested)
-            {
-            }
-
-            // Queued blocks must finish before the semaphore they release is disposed.
-            while (channel.Reader.TryRead(out var pending))
-            {
-                await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            }
-
-            throw;
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(staging))
-                {
-                    File.Delete(staging);
-                }
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                Console.Error.WriteLine($"Could not delete temp file '{staging}': {exception.Message}");
-            }
-        }
-    }
-
-    private static async Task<GenerationResult> WriteBlocksAsync(
-        ChannelReader<Task<GeneratedBlock>> blocks,
-        ChannelWriter<byte[]> freeBuffers,
-        string path,
-        CancellationToken cancellationToken)
-    {
-        await using FileStream output = new(
-            path,
+        FileStream output = new(
+            options.Output,
             FileMode.Create,
             FileAccess.Write,
             FileShare.None,
             bufferSize: 0,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-        long lines = 0;
-        long bytes = 0;
-
-        await foreach (var blockTask in blocks.ReadAllAsync(cancellationToken))
-        {
-            var block = await blockTask;
-            await output.WriteAsync(block.Bytes, cancellationToken);
-            bytes += block.Bytes.Length;
-            lines += block.Lines;
-            MemoryMarshal.TryGetArray(block.Bytes, out ArraySegment<byte> segment);
-            freeBuffers.TryWrite(segment.Array!);
-        }
-
-        return new GenerationResult(lines, bytes);
-    }
-
-    private async Task ProduceBlocksAsync(
-        ChannelWriter<Task<GeneratedBlock>> writer,
-        ChannelReader<byte[]> freeBuffers,
-        SemaphoreSlim generationSlots,
-        CancellationToken cancellationToken)
-    {
-        Random masterRandom = options.Seed is int seed ? new Random(seed) : new Random();
-        long remaining = options.SizeBytes;
+        var batchSize = (int)Math.Min(workers, blockCount);
+        var batch = GenerateBatch(generating, firstBlock: 0, batchSize, masterRandom, cancellationToken);
 
         try
         {
-            while (remaining > 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!await writer.WaitToWriteAsync(cancellationToken))
-                {
-                    break;
-                }
+            var nextBlock = (long)batchSize;
 
-                await generationSlots.WaitAsync(cancellationToken);
-                var budget = (int)Math.Min(BlockSizeBytes, remaining);
-                var blockSeed = masterRandom.Next();
-                var buffer = freeBuffers.TryRead(out var recycled)
-                    ? recycled
-                    : new byte[checked(BlockSizeBytes + _maximumLineBytes)];
-                var block = Task.Run(() =>
+            while (batchSize > 0)
+            {
+                var lineCounts = await batch;
+                (writing, generating) = (generating, writing);
+                batchSize = (int)Math.Min(workers, blockCount - nextBlock);
+                batch = GenerateBatch(generating, nextBlock, batchSize, masterRandom, cancellationToken);
+                nextBlock += batchSize;
+
+                for (var i = 0; i < lineCounts.Length; i++)
                 {
-                    try
-                    {
-                        return GenerateBlock(budget, blockSeed, buffer, cancellationToken);
-                    }
-                    finally
-                    {
-                        generationSlots.Release();
-                    }
-                }, cancellationToken);
-                // Cannot fail: this is the only writer and WaitToWriteAsync saw room, so every started block is
-                // either written or drained.
-                writer.TryWrite(block);
-                remaining -= budget;
+                    await output.WriteAsync(writing[i].GetBuffer().AsMemory(0, (int)writing[i].Length), cancellationToken);
+                    bytes += writing[i].Length;
+                    lines += lineCounts[i];
+                }
             }
 
-            writer.TryComplete();
+            await output.DisposeAsync();
+            return new GenerationResult(lines, bytes);
         }
-        catch (Exception exception)
+        catch
         {
-            writer.TryComplete(exception);
+            await ((Task)batch).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await output.DisposeAsync();
+            File.Delete(options.Output);
             throw;
         }
     }
 
-    internal static GeneratedBlock GenerateBlock(
-        int budget,
-        int seed,
-        byte[] buffer,
-        CancellationToken cancellationToken = default)
+    private Task<int[]> GenerateBatch(
+        MemoryStream[] buffers,
+        long firstBlock,
+        int batchSize,
+        Random masterRandom,
+        CancellationToken cancellationToken)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budget);
-        using MemoryStream stream = new(buffer, 0, buffer.Length, writable: true, publiclyVisible: true);
-        stream.SetLength(0);
-        stream.Position = 0;
-        var lines = 0;
-        using (StreamWriter writer = new(stream, _utf8NoBom, StreamWriterBufferChars, leaveOpen: true) { NewLine = "\n" })
-        {
-            Random random = new(seed);
-            long bytes = 0;
+        var blocks = new Task<int>[batchSize];
 
-            while (bytes < budget)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var line = new LineRecord(NextNumber(random), _textPool[random.Next(_textPool.Length)]).ToString();
-                var byteLength = Encoding.UTF8.GetByteCount(line) + 1;
-                writer.WriteLine(line);
-                bytes += byteLength;
-                lines++;
-            }
+        for (var i = 0; i < batchSize; i++)
+        {
+            var buffer = buffers[i];
+            buffer.Position = 0;
+            buffer.SetLength(0);
+            var budget = (int)Math.Min(BlockSizeBytes, options.SizeBytes - ((firstBlock + i) * BlockSizeBytes));
+            var blockSeed = masterRandom.Next();
+            blocks[i] = Task.Run(() => BlockGenerator.GenerateBlock(buffer, budget, blockSeed, cancellationToken), cancellationToken);
         }
 
-        return new GeneratedBlock(new ReadOnlyMemory<byte>(buffer, 0, checked((int)stream.Length)), lines);
+        return Task.WhenAll(blocks);
     }
 
-    // Mostly small numbers like the brief's example. About 1 in 100 gets a random length of 1-19 digits:
-    // a uniform draw over the whole long range would be almost always 19 digits and never hit the int boundary.
-    private static long NextNumber(Random random)
+    private static MemoryStream[] CreateBuffers(int count)
     {
-        if (random.Next(100) != 0)
+        var buffers = new MemoryStream[count];
+
+        for (var i = 0; i < count; i++)
         {
-            return random.Next(1, 100_000);
+            buffers[i] = new MemoryStream(BlockSizeBytes + BlockGenerator.MaximumLineBytes);
         }
 
-        var digits = random.Next(1, 20);
-        long low = 1;
-        for (var i = 1; i < digits; i++)
-        {
-            low *= 10;
-        }
-
-        return random.NextInt64(low, digits == 19 ? long.MaxValue : low * 10);
-    }
-
-    private static string[] BuildTextPool()
-    {
-        string[] special =
-        [
-            "A", "Z", "a", "z",
-            "Apple", "apple", "APPLE", "Apple pie", "Apple pie filling", "Application", "Applications",
-            "Banana", "banana", "Banana split",
-            "Cherry", "cherry", "Cherry 2.0", "Cherry is the best", "32. Cherry is the best",
-            "Date", "date", "Date 1.1.2026",
-            "Fig", "Fig 3",
-            "Grape", "Grape 1.5 kg",
-            "Version 1.9", "Version 1.10",
-            "Item 42", "Item 042",
-            "Zebra", "zebra",
-            "Olive oil 0.5 l", "Olive oil 0.75 l",
-            "Mango", "Mango 100%",
-            "Kiwi", "kiwi 2",
-            "Quince jam, 3 jars",
-            "A very long text value that exists to mix line lengths in the generated file"
-        ];
-
-        string[] adjectives =
-        [
-            "Red", "Green", "Blue", "Yellow", "Purple", "Orange", "Silver", "Golden", "Bitter",
-            "Sweet", "Sour", "Fresh", "Frozen", "Dried", "Wild", "Sunny", "Cloudy", "Quiet",
-            "Loud", "Ancient", "Modern", "Hidden", "Bright", "Gentle"
-        ];
-
-        string[] nouns =
-        [
-            "Apple", "Banana", "Cherry", "Date", "Elderberry", "Fig", "Grape", "Honeydew", "Kiwi",
-            "Lemon", "Mango", "Nectarine", "Olive", "Peach", "Quince", "Raspberry", "Strawberry",
-            "Tangerine", "Walnut", "Apricot", "Blueberry", "Cranberry", "Dragonfruit", "Grapefruit",
-            "Lime", "Melon", "Papaya", "Pear", "Plum", "Pomegranate", "Pumpkin", "Currant", "Coconut",
-            "Almond", "Chestnut", "Hazelnut", "Pistachio", "Blackberry", "Gooseberry", "Persimmon"
-        ];
-
-        var pool = new string[special.Length + (adjectives.Length * nouns.Length)];
-        special.CopyTo(pool, 0);
-        var index = special.Length;
-
-        foreach (var adjective in adjectives)
-        {
-            foreach (var noun in nouns)
-            {
-                pool[index++] = $"{adjective} {noun}";
-            }
-        }
-
-        return pool;
+        return buffers;
     }
 }

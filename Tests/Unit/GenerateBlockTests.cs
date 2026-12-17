@@ -19,9 +19,11 @@ public class GenerateBlockTests
     [Fact]
     public void ReportsTheNumberOfLinesItWrote()
     {
-        var block = GenerateBlock(4096, seed: 42);
+        MemoryStream stream = new();
 
-        Assert.Equal(block.Bytes.Span.Count((byte)'\n'), block.Lines);
+        var lines = BlockGenerator.GenerateBlock(stream, 4096, seed: 42);
+
+        Assert.Equal(stream.ToArray().Count(value => value == (byte)'\n'), lines);
     }
 
     [Fact]
@@ -31,8 +33,8 @@ public class GenerateBlockTests
         var block = GenerateBlock(budget, seed: 42);
         var finalLineBytes = Encoding.UTF8.GetByteCount(SplitLines(block)[^1]) + 1;
 
-        Assert.True(block.Bytes.Length >= budget);
-        Assert.InRange(block.Bytes.Length - budget, 0, finalLineBytes - 1);
+        Assert.True(block.Length >= budget);
+        Assert.InRange(block.Length - budget, 0, finalLineBytes - 1);
     }
 
     [Fact]
@@ -41,15 +43,16 @@ public class GenerateBlockTests
         var first = GenerateBlock(4096, seed: 17);
         var second = GenerateBlock(4096, seed: 17);
 
-        Assert.Equal(first.Bytes.ToArray(), second.Bytes.ToArray());
+        Assert.Equal(first, second);
     }
 
-    private static GeneratedBlock GenerateBlock(int budget, int seed) =>
-        FileGenerator.GenerateBlock(
-            budget,
-            seed,
-            new byte[FileGenerator.BlockSizeBytes + 1024]);
+    private static byte[] GenerateBlock(int budget, int seed)
+    {
+        MemoryStream stream = new();
+        BlockGenerator.GenerateBlock(stream, budget, seed);
+        return stream.ToArray();
+    }
 
-    private static string[] SplitLines(GeneratedBlock block) =>
-        Encoding.UTF8.GetString(block.Bytes.Span).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    private static string[] SplitLines(byte[] block) =>
+        Encoding.UTF8.GetString(block).Split('\n', StringSplitOptions.RemoveEmptyEntries);
 }
