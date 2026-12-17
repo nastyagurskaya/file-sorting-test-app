@@ -61,6 +61,6 @@ public class KWayMergerTests
     private static Task<long> Merge(IReadOnlyList<string> runs, TextWriter output)
     {
         TextReader[] readers = [.. runs.Select(run => new StringReader(run))];
-        return new KWayMerger().MergeAsync(readers, output, CancellationToken.None);
+        return KWayMerger.MergeAsync(readers, output, CancellationToken.None);
     }
 }

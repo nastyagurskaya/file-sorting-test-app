@@ -1,6 +1,6 @@
 using Generator;
-using Shared;
 using Sorter;
+using static Tests.Integration.SortAssertions;
 
 namespace Tests.Integration;
 
@@ -12,28 +12,17 @@ public class GeneratorSorterPipelineTests
     {
         using TempWorkspace workspace = new();
         await new FileGenerator(new GeneratorOptions(workspace.Input, 32 * 1024, 42, Workers: 4)).GenerateAsync();
-        var inputLines = File.ReadAllLines(workspace.Input);
+        var inputLineCount = File.ReadLines(workspace.Input).Count();
 
         var result = await new ExternalSorter(new SorterOptions(
             workspace.Input,
             workspace.Output,
             workspace.Temp,
             ChunkSizeBytes: 2 * 1024)).SortAsync();
-        var outputLines = File.ReadAllLines(workspace.Output);
 
-        Assert.Equal(inputLines.Length, result.LinesWritten);
-        Assert.Equal(inputLines.Order(StringComparer.Ordinal), outputLines.Order(StringComparer.Ordinal));
-        LineRecord? previous = null;
-        foreach (var line in outputLines)
-        {
-            Assert.True(LineRecord.TryParse(line, out var current));
-            if (previous is LineRecord earlier)
-            {
-                Assert.True(LineComparer.Instance.Compare(earlier, current) <= 0);
-            }
-
-            previous = current;
-        }
+        Assert.Equal(inputLineCount, result.LinesWritten);
+        AssertOrdered(workspace.Output);
+        AssertSameLines(workspace.Input, workspace.Output);
     }
 
     [Fact]

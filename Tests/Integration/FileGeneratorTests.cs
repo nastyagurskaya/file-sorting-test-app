@@ -8,18 +8,6 @@ namespace Tests.Integration;
 public class FileGeneratorTests
 {
     [Fact]
-    public async Task EveryGeneratedLineIsWellFormed()
-    {
-        using TempWorkspace workspace = new();
-        await Generate(workspace, sizeBytes: 64 * 1024, seed: 42);
-
-        foreach (var line in File.ReadLines(workspace.Output))
-        {
-            Assert.True(LineRecord.TryParse(line, out _), $"Generator produced a malformed line: {line}");
-        }
-    }
-
-    [Fact]
     public async Task ReportedCountsMatchTheFileOnDisk()
     {
         using TempWorkspace workspace = new();
@@ -45,7 +33,7 @@ public class FileGeneratorTests
     public async Task WritesAtLeastTheTargetWithAtMostOneLineOvershootPerBlock()
     {
         using TempWorkspace workspace = new();
-        const long target = 64 * 1024;
+        const long target = (2L * FileGenerator.BlockSizeBytes) + (1024 * 1024);
 
         var result = await Generate(workspace, target, seed: 42);
 
@@ -76,8 +64,10 @@ public class FileGeneratorTests
         using TempWorkspace singleWorker = new();
         using TempWorkspace fourWorkers = new();
 
-        await Generate(singleWorker, sizeBytes: 128 * 1024, seed: 42, workers: 1);
-        await Generate(fourWorkers, sizeBytes: 128 * 1024, seed: 42, workers: 4);
+        const long size = (2L * FileGenerator.BlockSizeBytes) + (1024 * 1024);
+
+        await Generate(singleWorker, size, seed: 42, workers: 1);
+        await Generate(fourWorkers, size, seed: 42, workers: 4);
 
         Assert.Equal(File.ReadAllBytes(singleWorker.Output), File.ReadAllBytes(fourWorkers.Output));
     }

@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading.Channels;
 using Shared;
 
@@ -9,11 +8,10 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
 {
     // Two pending chunks smooth brief worker imbalance without buffering one chunk per worker.
     private const int ChannelCapacity = 2;
-    private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public async Task<long> RunAsync(CancellationToken cancellationToken)
     {
-        var workerCount = options.Workers ?? Environment.ProcessorCount;
+        var workerCount = options.WorkerCount;
         var channel = Channel.CreateBounded<RunChunk>(
             new BoundedChannelOptions(ChannelCapacity)
             {
@@ -62,7 +60,7 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
     {
         try
         {
-            using var reader = OpenSequentialReader(options.Input);
+            using var reader = RunFiles.OpenSequentialReader(options.Input, detectEncodingFromByteOrderMarks: true);
             ChunkReader chunkReader = new(reader, options.ChunkSizeBytes);
             List<LineRecord> chunk = [];
 
@@ -92,7 +90,7 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
     private static async Task WriteChunkAsync(List<LineRecord> chunk, string path, CancellationToken cancellationToken)
     {
         CollectionsMarshal.AsSpan(chunk).Sort(LineComparer.Instance);
-        await using StreamWriter textWriter = OpenSequentialWriter(path);
+        await using StreamWriter textWriter = RunFiles.OpenSequentialWriter(path);
         RecordWriter writer = new(textWriter);
 
         foreach (var record in chunk)
@@ -102,27 +100,4 @@ internal sealed class SplitPhase(SorterOptions options, RunFiles runFiles)
 
         await writer.FlushAsync(cancellationToken);
     }
-
-    private static StreamReader OpenSequentialReader(string path) =>
-        new(new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                SorterBufferSizes.FileStreamBytes,
-                FileOptions.Asynchronous | FileOptions.SequentialScan),
-            _utf8NoBom,
-            detectEncodingFromByteOrderMarks: true,
-            bufferSize: SorterBufferSizes.ReaderChars);
-
-    private static StreamWriter OpenSequentialWriter(string path) =>
-        new(new FileStream(
-                path,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                SorterBufferSizes.FileStreamBytes,
-                FileOptions.Asynchronous | FileOptions.SequentialScan),
-            _utf8NoBom,
-            SorterBufferSizes.WriterChars);
 }

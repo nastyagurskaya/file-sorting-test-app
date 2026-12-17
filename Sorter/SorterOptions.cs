@@ -9,6 +9,9 @@ internal record SorterOptions(
     int MergeFactor = SorterOptions.DefaultMergeFactor)
 {
     public const int DefaultMergeFactor = 64;
+
+    // Every worker holds a whole chunk, so the cap keeps default split memory independent of the core count.
+    public int WorkerCount => Workers ?? Math.Min(Environment.ProcessorCount, 4);
 }
 
 internal record SortResult(long LinesWritten, long LinesSkipped, int RunCount, int MergePasses);

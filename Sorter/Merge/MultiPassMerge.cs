@@ -1,12 +1,7 @@
-using System.Text;
-using Sorter.Split;
-
 namespace Sorter.Merge;
 
 internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
 {
-    private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-
     public int MergePasses { get; private set; }
 
     public async Task<long> RunAsync(CancellationToken cancellationToken)
@@ -64,11 +59,11 @@ internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
             for (var i = 0; i < inputs.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                readers.Add(OpenSequentialReader(inputs[i]));
+                readers.Add(RunFiles.OpenSequentialReader(inputs[i], detectEncodingFromByteOrderMarks: false));
             }
 
-            await using StreamWriter writer = OpenSequentialWriter(outputPath);
-            return await new KWayMerger().MergeAsync(readers, writer, cancellationToken);
+            await using StreamWriter writer = RunFiles.OpenSequentialWriter(outputPath);
+            return await KWayMerger.MergeAsync(readers, writer, cancellationToken);
         }
         finally
         {
@@ -78,27 +73,4 @@ internal sealed class MultiPassMerge(SorterOptions options, RunFiles runFiles)
             }
         }
     }
-
-    private static StreamReader OpenSequentialReader(string path) =>
-        new(new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                SorterBufferSizes.FileStreamBytes,
-                FileOptions.Asynchronous | FileOptions.SequentialScan),
-            _utf8NoBom,
-            detectEncodingFromByteOrderMarks: false,
-            bufferSize: SorterBufferSizes.ReaderChars);
-
-    private static StreamWriter OpenSequentialWriter(string path) =>
-        new(new FileStream(
-                path,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                SorterBufferSizes.FileStreamBytes,
-                FileOptions.Asynchronous | FileOptions.SequentialScan),
-            _utf8NoBom,
-            SorterBufferSizes.WriterChars);
 }

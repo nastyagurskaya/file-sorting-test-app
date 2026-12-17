@@ -2,13 +2,12 @@ using Shared;
 using Sorter;
 
 const long DefaultChunkSize = 64L * 1024 * 1024;
-const int DefaultMaxWorkers = 4;
 
 string? input = null;
 string? output = null;
 var temp = Path.GetTempPath();
 var chunkSize = DefaultChunkSize;
-var workers = Math.Min(Environment.ProcessorCount, DefaultMaxWorkers);
+int? workers = null;
 var mergeFactor = SorterOptions.DefaultMergeFactor;
 var valid = args.Length % 2 == 0;
 
@@ -29,7 +28,8 @@ for (var i = 0; valid && i < args.Length; i += 2)
             valid = SizeParser.TryParse(args[i + 1], out chunkSize);
             break;
         case "--workers":
-            valid = int.TryParse(args[i + 1], out workers) && workers > 0;
+            valid = int.TryParse(args[i + 1], out var parsedWorkers) && parsedWorkers > 0;
+            workers = parsedWorkers;
             break;
         case "--merge-factor":
             valid = int.TryParse(args[i + 1], out mergeFactor) && mergeFactor >= 2;
@@ -46,6 +46,7 @@ if (!valid || input is null || output is null)
     return 1;
 }
 
+SorterOptions options = new(input, output, temp, chunkSize, workers, mergeFactor);
 SortResult result;
 using CancellationTokenSource cancellationTokenSource = new();
 ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
@@ -59,7 +60,7 @@ Console.CancelKeyPress += cancelHandler;
 // and keeps its stack trace.
 try
 {
-    result = await new ExternalSorter(new SorterOptions(input, output, temp, chunkSize, workers, mergeFactor))
+    result = await new ExternalSorter(options)
         .SortAsync(cancellationTokenSource.Token);
 }
 catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested)
@@ -76,7 +77,7 @@ finally
     Console.CancelKeyPress -= cancelHandler;
 }
 
-Console.WriteLine($"Sorted {result.LinesWritten:N0} lines from {result.RunCount:N0} runs ({result.MergePasses} intermediate merge passes) to {output} on {workers} workers.");
+Console.WriteLine($"Sorted {result.LinesWritten:N0} lines from {result.RunCount:N0} runs ({result.MergePasses} intermediate merge passes) to {output} on {options.WorkerCount} workers.");
 
 if (result.LinesSkipped > 0)
 {

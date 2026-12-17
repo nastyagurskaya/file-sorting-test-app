@@ -2,9 +2,9 @@ using Shared;
 
 namespace Sorter.Merge;
 
-internal sealed class KWayMerger
+internal static class KWayMerger
 {
-    public async Task<long> MergeAsync(
+    public static async Task<long> MergeAsync(
         IReadOnlyList<TextReader> readers,
         TextWriter writer,
         CancellationToken cancellationToken)

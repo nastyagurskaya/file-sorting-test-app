@@ -5,13 +5,7 @@ using Shared;
 
 namespace Generator;
 
-internal record GeneratorOptions(
-    string Output,
-    long SizeBytes,
-    int? Seed,
-    int? Workers = null);
-
-internal record GenerationResult(long LinesWritten, long BytesWritten);
+internal readonly record struct GeneratedBlock(ReadOnlyMemory<byte> Bytes, int Lines);
 
 internal sealed class FileGenerator(GeneratorOptions options)
 {
@@ -19,9 +13,6 @@ internal sealed class FileGenerator(GeneratorOptions options)
     internal const int BlockSizeBytes = 4 * 1024 * 1024;
     private const int StreamWriterBufferChars = 1024;
     private const int MaximumNumberChars = 20;
-
-    // Four workers beat ten in the three-run 1 GB medians for both measured block sizes.
-    private const int DefaultMaxWorkers = 4;
 
     private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly string[] _textPool = BuildTextPool();
@@ -31,14 +22,14 @@ internal sealed class FileGenerator(GeneratorOptions options)
     public async Task<GenerationResult> GenerateAsync(CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(options.SizeBytes);
-        var workerCount = options.Workers ?? Math.Min(Environment.ProcessorCount, DefaultMaxWorkers);
+        var workerCount = options.WorkerCount;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workerCount, nameof(options.Workers));
 
         using CancellationTokenSource linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         // The semaphore caps blocks being generated at workers; the channel caps blocks held in memory at
         // workers queued plus the one being written.
         using SemaphoreSlim generationSlots = new(workerCount, workerCount);
-        var channel = Channel.CreateBounded<Task<ReadOnlyMemory<byte>>>(
+        var channel = Channel.CreateBounded<Task<GeneratedBlock>>(
             new BoundedChannelOptions(workerCount)
             {
                 FullMode = BoundedChannelFullMode.Wait,
@@ -94,7 +85,7 @@ internal sealed class FileGenerator(GeneratorOptions options)
     }
 
     private static async Task<GenerationResult> WriteBlocksAsync(
-        ChannelReader<Task<ReadOnlyMemory<byte>>> blocks,
+        ChannelReader<Task<GeneratedBlock>> blocks,
         ChannelWriter<byte[]> freeBuffers,
         string path,
         CancellationToken cancellationToken)
@@ -113,10 +104,10 @@ internal sealed class FileGenerator(GeneratorOptions options)
         await foreach (var blockTask in blocks.ReadAllAsync(cancellationToken))
         {
             var block = await blockTask;
-            await output.WriteAsync(block, cancellationToken);
-            bytes += block.Length;
-            lines += CountLines(block.Span);
-            MemoryMarshal.TryGetArray(block, out ArraySegment<byte> segment);
+            await output.WriteAsync(block.Bytes, cancellationToken);
+            bytes += block.Bytes.Length;
+            lines += block.Lines;
+            MemoryMarshal.TryGetArray(block.Bytes, out ArraySegment<byte> segment);
             freeBuffers.TryWrite(segment.Array!);
         }
 
@@ -124,7 +115,7 @@ internal sealed class FileGenerator(GeneratorOptions options)
     }
 
     private async Task ProduceBlocksAsync(
-        ChannelWriter<Task<ReadOnlyMemory<byte>>> writer,
+        ChannelWriter<Task<GeneratedBlock>> writer,
         ChannelReader<byte[]> freeBuffers,
         SemaphoreSlim generationSlots,
         CancellationToken cancellationToken)
@@ -174,7 +165,7 @@ internal sealed class FileGenerator(GeneratorOptions options)
         }
     }
 
-    internal static ReadOnlyMemory<byte> GenerateBlock(
+    internal static GeneratedBlock GenerateBlock(
         int budget,
         int seed,
         byte[] buffer,
@@ -184,6 +175,7 @@ internal sealed class FileGenerator(GeneratorOptions options)
         using MemoryStream stream = new(buffer, 0, buffer.Length, writable: true, publiclyVisible: true);
         stream.SetLength(0);
         stream.Position = 0;
+        var lines = 0;
         using (StreamWriter writer = new(stream, _utf8NoBom, StreamWriterBufferChars, leaveOpen: true) { NewLine = "\n" })
         {
             Random random = new(seed);
@@ -196,24 +188,11 @@ internal sealed class FileGenerator(GeneratorOptions options)
                 var byteLength = Encoding.UTF8.GetByteCount(line) + 1;
                 writer.WriteLine(line);
                 bytes += byteLength;
-            }
-        }
-
-        return new ReadOnlyMemory<byte>(buffer, 0, checked((int)stream.Length));
-    }
-
-    private static long CountLines(ReadOnlySpan<byte> block)
-    {
-        long lines = 0;
-        foreach (var value in block)
-        {
-            if (value == (byte)'\n')
-            {
                 lines++;
             }
         }
 
-        return lines;
+        return new GeneratedBlock(new ReadOnlyMemory<byte>(buffer, 0, checked((int)stream.Length)), lines);
     }
 
     // Mostly small numbers like the brief's example. About 1 in 100 gets a random length of 1-19 digits:

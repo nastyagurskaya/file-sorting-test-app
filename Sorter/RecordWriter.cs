@@ -5,14 +5,15 @@ namespace Sorter;
 
 internal sealed class RecordWriter(TextWriter writer)
 {
+    private static readonly int _prefixAndNewlineLength = SorterBufferSizes.NumberChars + LineRecord.Separator.Length + 1;
+
     private readonly TextWriter _writer = writer;
     private readonly char[] _buffer = new char[SorterBufferSizes.WriterChars];
     private int _length;
 
     public async ValueTask WriteAsync(LineRecord record, CancellationToken cancellationToken)
     {
-        var prefixAndNewlineLength = SorterBufferSizes.NumberChars + LineRecord.Separator.Length + 1;
-        if (_buffer.Length - _length < prefixAndNewlineLength)
+        if (_buffer.Length - _length < _prefixAndNewlineLength)
         {
             await FlushBufferAsync(cancellationToken);
         }
